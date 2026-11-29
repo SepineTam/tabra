@@ -188,6 +188,8 @@ class Dataset:
         """从当前数据集中删除指定变量及其标签，保留观测行。"""
         self._table.drop_variable(name)
 
-    def rename_variable(self, old: Hashable, new: Hashable) -> None:
-        """把当前数据集中的 old 改名为 new，保留原有列顺序、数据和标签。"""
+    def rename(self, old: Hashable, new: Hashable) -> None:
+        """原地修改列名。原名不存在时引发 KeyError，新名已被其他列占用时引发 ValueError。"""
         self._table.rename_variable(old, new)
+
+    rename_variable = rename
