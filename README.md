@@ -7,6 +7,9 @@ Tabra is a Python toolkit for empirical research workflows, designed for data pr
 [![Issue](https://img.shields.io/badge/Issue-report-green.svg)](https://github.com/sepinetam/tabra/issues/new)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/SepineTam/tabra)
 
+当前，我们在重构该项目因此前的代码过于混乱。
+**先规矩立住了，代码写起来才不烧心。**
+
 ## Quickly Start
 
 ```bash
