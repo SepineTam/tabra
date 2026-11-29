@@ -7,10 +7,12 @@
 # @Email  : sepinetam@gmail.com
 # @File   : tabra/data/dataset.py
 
+from __future__ import annotations
+
 import sys
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
 from types import FrameType
-from typing import Self
+from typing import TYPE_CHECKING, Never, Self, overload
 
 import pandas as pd
 
@@ -18,6 +20,9 @@ from .metadata import VariableMetadata
 from .summary import VariableSummary
 from .table import ColumnILoc, Table
 from .variable import Variable
+
+if TYPE_CHECKING:
+    from ..core.engine import Tabra
 
 
 class Dataset:
@@ -27,6 +32,13 @@ class Dataset:
         """创建名为 Untitled 的空数据集，之后可以逐列添加变量。"""
         self.name: str = "Untitled"
         self._table = Table()
+
+    @property
+    def table_hash(self) -> str:
+        """按主表的形状和单元格内容计算 SHA-256，每次读取都反映最新数据。"""
+        from ..native.table_hash import table_hash
+
+        return table_hash(self)
 
     @classmethod
     def from_memory(cls, caller: FrameType | None = None) -> Self:
@@ -44,11 +56,44 @@ class Dataset:
         return cls()
 
     @classmethod
-    def from_pandas(cls, df: pd.DataFrame) -> Self:
-        """把 DataFrame 导入一个新数据集，保留原始行索引、列顺序和各列的存储类型。"""
+    def from_pandas(
+        cls, df: pd.DataFrame, *,
+        variable_labels: Mapping[Hashable, str] | None = None,
+        value_labels: Mapping[Hashable, Mapping[Hashable, str]] | None = None,
+    ) -> Self:
+        """按原始行列顺序建表；有实际内容的 pandas 行索引转为前置的普通匹配变量。"""
         dataset = cls()
-        dataset._table = Table.from_pandas(df)
+        dataset._table = Table.from_pandas(df, variable_labels=variable_labels, value_labels=value_labels)
         return dataset
+
+    @classmethod
+    def _from_columns(
+        cls, frame: pd.DataFrame, variables: list[VariableMetadata], *, index_positions: list[int] | None = None
+    ) -> Self:
+        """读取按列位置组织的文件元数据，保留重复列名和各列独立的标签。"""
+        dataset = cls()
+        labels = ((v.label, v.value_label_mask) for v in variables)
+        dataset._table = Table.from_columns(frame, labels, index_positions=index_positions)
+        return dataset
+
+    @property
+    def index(self) -> pd.RangeIndex:
+        """观测行号始终从 0 开始；返回副本以隔离对索引名的修改。"""
+        return self._table.index.copy()
+
+    @property
+    def index_variables(self) -> list[Hashable]:
+        """返回当前登记的匹配变量名列表，顺序与 set_index() 的参数一致。"""
+        return self._table.index_variables
+
+    @property
+    def _index_positions(self) -> list[int]:
+        """返回匹配键的物理列位置，供格式读写器引用各列。"""
+        return self._table.index_positions
+
+    def set_index(self, *names: Hashable) -> None:
+        """原地设置匹配变量，保留每一列及其顺序；无参清空。"""
+        self._table.set_index(*names)
 
     @property
     def observations(self) -> int:
@@ -95,6 +140,10 @@ class Dataset:
         result = pd.DataFrame(rows, columns=VariableSummary._fields, dtype=object)
         return result.astype({"n": "int64", "missing": "int64"}).rename(columns={"n": "N"})
 
+    def head(self, n: int = 5) -> pd.DataFrame:
+        """返回前 n 行的 DataFrame，负数表示省略末尾相应行数。"""
+        return self._table.to_pandas(rows=slice(n))
+
     def to_pandas(self) -> pd.DataFrame:
         """把各列原值组装成 DataFrame。Tabra 的变量标签和值标签单独保存在 Variable 上。"""
         return self._table.to_pandas()
@@ -107,13 +156,33 @@ class Dataset:
         """在当前数据集末尾添加一列。新列须与已有观测的索引和顺序一致。"""
         self._table.add_variable(variable)
 
-    def __add__(self, variable: Variable) -> Self:
-        """data + variable 和 data += variable 共用此方法，约定修改当前数据集并返回 self。"""
-        if not isinstance(variable, Variable):
-            raise TypeError("Dataset addition requires a Variable")
+    @overload
+    def __add__(self, other: Variable, /) -> Self:
+        """追加一列并返回当前数据集。"""
+        ...
 
-        # TODO: 在这里写加入 variable 的规则，完成后返回 self。
-        raise NotImplementedError("Dataset + Variable is not implemented yet")
+    @overload
+    def __add__(self, other: Dataset | Tabra, /) -> Never:
+        """整表相加的匹配规则待定，调用时抛出 NotImplementedError。"""
+        ...
+
+    def __add__(self, other: Variable | Dataset | Tabra, /) -> Self:
+        """+ 和 += 均原地追加变量，观测数和匹配键的检查沿用 add_variable。"""
+        if isinstance(other, Variable):
+            self.add_variable(other)
+            return self
+
+        from ..core.engine import Tabra
+
+        if isinstance(other, (Dataset, Tabra)):
+            # TODO: 为后续的 merge 做好准备
+            raise NotImplementedError(f"Addition with a {type(other).__name__} is not implemented")
+        raise TypeError(f"Expected a Variable, Dataset or Tabra, got {type(other).__name__}")
+
+    def __sub__(self, name: Hashable, /) -> Self:
+        """data - name 和 data -= name 都删除一列，并返回同一个数据集。"""
+        self.drop_variable(name)
+        return self
 
     def drop_variable(self, name: Hashable) -> None:
         """从当前数据集中删除指定变量及其标签，保留观测行。"""
