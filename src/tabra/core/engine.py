@@ -18,6 +18,7 @@ import pandas as pd
 
 from ..data.dataset import Dataset
 from ..data.variable import Variable
+from .about import AboutInfo, collect_about
 
 
 class Tabra:
@@ -108,6 +109,15 @@ class Tabra:
     def table_hash(self) -> str:
         """返回当前主表的哈希，可用于比较两次分析使用的数据。"""
         return self.data.table_hash
+
+    def about(self, is_display: bool = False) -> AboutInfo:
+        """返回运行环境报告。脚本可传入 True 打印文本，IPython 可渲染单元格结果。"""
+        info = collect_about()
+        if is_display:
+            get_shell = getattr(sys.modules.get("IPython"), "get_ipython", None)
+            if get_shell is None or get_shell() is None:
+                print(info)
+        return info
 
     def describe(self, variables: Hashable | list[Hashable] | None = None) -> pd.DataFrame:
         """查看当前数据集的变量定义，参数与 data.describe() 相同。"""
