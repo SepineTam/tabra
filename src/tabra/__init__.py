@@ -7,7 +7,19 @@
 # @Email  : sepinetam@gmail.com
 # @File   : tabra/__init__.py
 
-from .core.engine import Tabra
+from .core import (
+    Condition,
+    ConditionColumnError,
+    ConditionError,
+    ConditionParameterError,
+    ConditionSyntaxError,
+    ConditionTypeError,
+    Expression,
+    Tabra,
+    cal,
+    function,
+)
+from .data.missing import missing
 from .data.io import (
     export_data,
     load_csv,
@@ -25,6 +37,16 @@ from .data.io import (
 
 __all__ = [
     "Tabra",
+    "Expression",
+    "cal",
+    "function",
+    "missing",
+    "Condition",
+    "ConditionError",
+    "ConditionParameterError",
+    "ConditionSyntaxError",
+    "ConditionColumnError",
+    "ConditionTypeError",
     "load_data",
     "load_stata",
     "load_tabra",

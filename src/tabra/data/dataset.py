@@ -23,6 +23,8 @@ from .table import ColumnILoc, Table
 from .variable import Variable
 
 if TYPE_CHECKING:
+    from ..core.calculate import Expression
+    from ..core.condition import Condition
     from ..core.engine import Tabra
 
 
@@ -152,6 +154,48 @@ class Dataset:
     def get_variable(self, name: Hashable) -> Variable:
         """按列名返回 Variable 的副本。复制范围见 Variable.copy()。"""
         return self._table.get_variable(name)
+
+    def gen(
+        self, name: Hashable, expr: str | Expression, condition: Condition | None = None, *,
+        replace: bool = False, params: Mapping[str, object] | None = None,
+    ) -> None:
+        """生成一列。公式与 condition 都读取修改前的全表，条件只决定写入哪些行。
+
+        新列未选中的行为缺失；replace=True 时允许覆盖，原列未选中的值和变量标签保留。
+        字符串中的 ^ 表示幂，params 为公式与条件共同提供 @name 参数。
+        """
+        if not isinstance(replace, bool):
+            raise TypeError("replace must be a bool")
+        self._assign_expression(name, expr, condition, replace=replace, existing_only=False, params=params)
+
+    egen = gen
+
+    def replace(
+        self, name: Hashable, expr: object, condition: Condition | None = None, *,
+        params: Mapping[str, object] | None = None,
+    ) -> None:
+        """只修改已有列。支持公式、cal 表达式以及 missing 等 Python 标量。"""
+        self._assign_expression(name, expr, condition, replace=True, existing_only=True, params=params)
+
+    def _assign_expression(
+        self, name: Hashable, expr: object, condition: Condition | None, *,
+        replace: bool, existing_only: bool, params: Mapping[str, object] | None,
+    ) -> None:
+        """校验目标，在旧数据上算好选择和数值后，才把整列结果交给 Table。"""
+        from ..core.calculate import Expression
+        from ..core.calculate._evaluation import ValueEvaluation
+        from ..core.calculate._values import assigned_values
+        from ..core.condition import Condition
+
+        if condition is not None and not isinstance(condition, Condition):
+            raise TypeError("condition must be a Condition or None")
+        target = self._table._assignment_target(name, replace=replace, existing_only=existing_only)
+        formula = Expression.from_value(expr)
+        evaluation = ValueEvaluation(self, params)
+        mask = None if condition is None else condition._mask(self, params, shared=evaluation)
+        values = formula._evaluate_on(evaluation)
+        updated = assigned_values(values, target.values if target is not None else None, mask)
+        self._table._commit_values(name, target, updated)
 
     def as_date(
         self, name: Hashable, precision: DatePrecision = "auto", *,

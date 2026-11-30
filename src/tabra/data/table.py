@@ -266,6 +266,34 @@ class Table:
         """按名称取出一列的副本。修改副本的变量名或值标签不会写回表中。"""
         return self._variables[self._column_position(name)].copy()
 
+    def _assignment_target(self, name: Hashable, *, replace: bool, existing_only: bool) -> Variable | None:
+        """计算前校验列名及覆盖规则，按惟一的原列对象定位写入目标。"""
+        try:
+            position = self._column_position(name)
+        except KeyError:
+            if existing_only:
+                raise
+            self._check_new_name(name)
+            return None
+        if not replace:
+            raise ValueError(f"Variable {name!r} already exists")
+        return self._variables[position]
+
+    def _commit_values(self, name: Hashable, target: Variable | None, values: pd.Series) -> None:
+        """计算成功后一次追加或替换，已有列的物理位置、标签和匹配键均沿用。"""
+        if not values.index.equals(self.index):
+            raise ValueError("Expression index must match the dataset row numbers")
+        if target is None:
+            self.add_variable(Variable(name, values))
+            return
+        if self._variables[self._column_position(name)] is not target:
+            raise ValueError(f"Variable {name!r} changed during calculation")
+        if values is not target.values:
+            updated = values.copy()
+            updated.name = name
+            updated.index = self.index
+            target.values = updated
+
     def as_date(self, name: Hashable, precision: DatePrecision, *, format: str | None, errors: DateErrors) -> None:
         """全部值和标签验证成功后，在原有位置替换这一列，匹配键引用同一位置。"""
         position = self._column_position(name)
