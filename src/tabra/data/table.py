@@ -266,6 +266,40 @@ class Table:
         """按名称取出一列的副本。修改副本的变量名或值标签不会写回表中。"""
         return self._variables[self._column_position(name)].copy()
 
+    @property
+    def labels(self) -> dict[Hashable, str | None]:
+        """按列顺序返回各列说明。重名列需用 describe() 按位置查看。"""
+        if not self.columns.is_unique:
+            raise ValueError("Column names must be unique for data.label. Use data.describe() for duplicate names.")
+        return {variable.name: variable.label for variable in self._variables}
+
+    def get_label(self, name: Hashable) -> str | None:
+        """读取指定列的说明，未设置时返回 None。"""
+        return self._variables[self._column_position(name)].label
+
+    def set_label(self, name: Hashable, label: str | None) -> None:
+        """就地更新指定列的说明，传入 None 清除说明。"""
+        variable = self._variables[self._column_position(name)]
+        if label is not None and not isinstance(label, str):
+            raise TypeError("Column label must be a string or None")
+        variable.label = label
+
+    def get_value_labels(self, name: Hashable) -> dict[Hashable, str]:
+        """复制指定列的原值到显示文字的映射，未设置时返回空字典。"""
+        labels = self._variables[self._column_position(name)].value_label_mask
+        return {} if labels is None else labels.copy()
+
+    def set_value_labels(self, name: Hashable, mapping: Mapping[Hashable, str] | None) -> None:
+        """复制并替换整份值标签，检查通过后才写回变量。"""
+        variable = self._variables[self._column_position(name)]
+        if mapping is not None:
+            if not isinstance(mapping, Mapping):
+                raise TypeError("Value labels must be a mapping or None")
+            mapping = dict(mapping)
+            if any(not isinstance(text, str) for text in mapping.values()):
+                raise TypeError("Each value label must be a string")
+        variable.value_label_mask = mapping
+
     def _assignment_target(self, name: Hashable, *, replace: bool, existing_only: bool) -> Variable | None:
         """计算前校验列名及覆盖规则，按惟一的原列对象定位写入目标。"""
         try:

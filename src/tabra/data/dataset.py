@@ -128,6 +128,27 @@ class Dataset:
         """按列顺序返回变量元数据快照。每列对应一项，name 保留原始列名。"""
         return self._table.variable_metadata()
 
+    @property
+    def label(self) -> dict[Hashable, str | None]:
+        """按列顺序返回 {列名: 整列说明} 的快照，含未设置说明的列。重名时引发 ValueError。"""
+        return self._table.labels
+
+    def get_label(self, name: Hashable) -> str | None:
+        """读取整列说明，例如“价格 (USD)”。未设置时返回 None。"""
+        return self._table.get_label(name)
+
+    def set_label(self, name: Hashable, label: str | None) -> None:
+        """设置整列说明，传入 None 清除说明。"""
+        self._table.set_label(name, label)
+
+    def get_variable_label(self, name: Hashable) -> dict[Hashable, str]:
+        """返回该列的值标签字典副本，例如 {0: "对照组", 1: "处理组"}。未设置时返回 {}。"""
+        return self._table.get_value_labels(name)
+
+    def set_variable_label(self, name: Hashable, mapping: Mapping[Hashable, str] | None) -> None:
+        """替换该列的整份值标签。未映射的值按原样显示，传入 None 清除映射。"""
+        self._table.set_value_labels(name, mapping)
+
     def describe(self, variables: Hashable | list[Hashable] | None = None) -> pd.DataFrame:
         """查看变量定义。可传入单个列名或列名列表，默认每个变量一行。"""
         rows = [
