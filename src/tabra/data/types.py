@@ -13,6 +13,33 @@ import pandas as pd
 from pandas.api.types import infer_dtype, is_object_dtype
 
 
+def is_boolean_variable(values: pd.Series) -> bool:
+    """布尔存储或有效数值全为 0/1 的列视为布尔变量；全缺失的数值列沿用存储类型。"""
+    dtype = values.dtype
+    if isinstance(dtype, pd.CategoricalDtype):
+        return False
+    if pd.api.types.is_bool_dtype(dtype):
+        return True
+    if pd.api.types.is_object_dtype(dtype):
+        valid = values.dropna()
+        kind = pd.api.types.infer_dtype(valid, skipna=False)
+        if kind == "boolean":
+            return True
+        if kind in {"mixed-integer", "mixed"}:
+            # object 列可能混存整数、浮点和 Decimal，逐项排除字符串、日期及容器。
+            return all(
+                pd.api.types.infer_dtype([value], skipna=False) in {"boolean", "integer", "floating", "decimal"}
+                and value in (0, 1) for value in valid
+            )
+        if kind not in {"integer", "floating", "mixed-integer-float", "decimal"}:
+            return False
+    elif pd.api.types.is_integer_dtype(dtype) or pd.api.types.is_float_dtype(dtype):
+        valid = values.dropna()
+    else:
+        return False
+    return not valid.empty and bool((valid.eq(0) | valid.eq(1)).all())
+
+
 class DataType(Enum):
     """预留的枚举，当前尚未定义成员。"""
     ...
@@ -40,11 +67,14 @@ class VariableType(Enum):
 
     @classmethod
     def from_series(cls, values: pd.Series) -> "VariableType":
-        """根据 Series 的存储类型和非缺失值推断变量类别。
+        """从当前有效值判断逻辑类型。数值指示变量报告为 boolean，原始编码留在 Series 中。"""
+        if is_boolean_variable(values):
+            return cls.boolean
+        return cls.storage_family(values)
 
-        例如，全缺失的可空整数列仍归为 integer，全缺失的 object 列归为 null。
-        无法识别的类型归为 other，原始值和存储类型都保留。
-        """
+    @classmethod
+    def storage_family(cls, values: pd.Series) -> "VariableType":
+        """识别原始存储家族，供数值校验和读取旧文件使用，不将数值编码解释为布尔值。"""
         kind = infer_dtype(values, skipna=True)
         if kind != "empty" and is_object_dtype(values.dtype) and values.isna().all():
             return cls.null

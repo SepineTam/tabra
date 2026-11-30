@@ -17,7 +17,9 @@ from numpy.typing import DTypeLike
 import pandas as pd
 from pandas.api.types import is_integer_dtype, is_scalar
 
+from ._dates import DateErrors, DatePrecision, convert_dates
 from .metadata import VariableMetadata
+from .operations import missing_capable
 from .summary import VariableSummary
 from .types import VariableType
 
@@ -69,6 +71,30 @@ class Variable:
             self.name, self.values.copy(), label=self.label, value_label_mask=copy(self.value_label_mask)
         )
 
+    def as_date(
+        self, precision: DatePrecision = "auto", *, format: str | None = None, errors: DateErrors = "raise",
+    ) -> "Variable":
+        """返回时间变量副本。2025、2025Q1 和 2025-03 分别保留年度、季度和月份。
+
+        非 ISO 文本可指定 format。混合精度需指定共同精度，如 precision="year"。
+        day 取本地日历日期的零点，datetime 保留时刻和时区；只有年份时不能细化为日。
+        非法值默认报错，errors="coerce" 可将其置为缺失。值标签按相同规则转换编码，
+        合并为同一取值的不同标签会报错。
+        """
+        source = self.values.copy(deep=False)
+        source.name = self.name
+        values, resolved = convert_dates(source, precision, format, errors)
+        labels = None
+        if self.value_label_mask is not None:
+            labels = {}
+            codes = pd.Series(list(self.value_label_mask), dtype=object, name=self.name)
+            keys, _ = convert_dates(codes, resolved, format, "raise")
+            for key, label in zip(keys, self.value_label_mask.values(), strict=True):
+                if pd.isna(key) or (key in labels and labels[key] != label):
+                    raise ValueError(f"Cannot preserve value labels for {self.name!r} at {resolved} precision")
+                labels[key] = label
+        return Variable(self.name, values, label=self.label, value_label_mask=labels)
+
     def _set_values_at(self, rows, value) -> None:
         """按行位置写入标量。整数列首次写入缺失时保留位宽，赋值成功才替换原列。"""
         if not is_scalar(value):
@@ -76,12 +102,8 @@ class Variable:
         values = self.values.copy(deep=False)
         if not isinstance(rows, Integral) and values.iloc[rows].empty:
             return
-        dtype = values.dtype
-        if isinstance(dtype, np.dtype) and dtype.kind in "iub" and pd.isna(value):
-            nullable = {"i": "Int", "u": "UInt", "b": "boolean"}[dtype.kind]
-            if dtype.kind != "b":
-                nullable += str(dtype.itemsize * 8)
-            values = values.astype(nullable)
+        if isinstance(values.dtype, np.dtype) and values.dtype.kind in "iub" and pd.isna(value):
+            values = missing_capable(values)
             value = pd.NA
         values.iloc[rows] = value
         self.values = values

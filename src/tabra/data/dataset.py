@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Never, Self, overload
 
 import pandas as pd
 
+from ._dates import DateErrors, DatePrecision
 from .metadata import VariableMetadata
 from .summary import VariableSummary
 from .table import ColumnILoc, Table
@@ -151,6 +152,13 @@ class Dataset:
     def get_variable(self, name: Hashable) -> Variable:
         """按列名返回 Variable 的副本。复制范围见 Variable.copy()。"""
         return self._table.get_variable(name)
+
+    def as_date(
+        self, name: Hashable, precision: DatePrecision = "auto", *,
+        format: str | None = None, errors: DateErrors = "raise",
+    ) -> None:
+        """原地把一列转为日历期间或日期时间。失败时保留原列及其标签。"""
+        self._table.as_date(name, precision, format=format, errors=errors)
 
     def add_variable(self, variable: Variable) -> None:
         """在当前数据集末尾添加一列。新列须与已有观测的索引和顺序一致。"""

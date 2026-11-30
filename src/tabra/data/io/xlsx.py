@@ -21,7 +21,7 @@ import pandas as pd
 from ..dataset import Dataset
 from ..metadata import VariableMetadata
 from ..types import VariableType
-from ._excel_types import decode_key, decode_series, encode_key, encode_value, storage_dtype_for
+from ._excel_types import cell_type_for, decode_key, decode_series, encode_key, encode_value, storage_dtype_for
 from .base import IOBase, uncompressed_path
 
 if TYPE_CHECKING:
@@ -185,14 +185,15 @@ class ExcelIO(IOBase):
                 role = "index" if position in match_positions else "variable"
                 name = info.name
                 kind = info.dtype.value
+                storage = storage_dtype_for(series)
                 key = _field_name(name, role, used)
                 encoded_name, name_type = encode_key(name)
                 _write_row(variables, position + 2, (
-                    key, role, encoded_name, kind, storage_dtype_for(series),
+                    key, role, encoded_name, kind, storage,
                     encode_value(info.label, "string"), name_type,
                 ))
                 headers.append(key)
-                kinds.append(kind)
+                kinds.append(cell_type_for(kind, storage))
                 for code, text in (info.value_label_mask or {}).items():
                     encoded_code, code_type = encode_key(code)
                     _write_row(mappings, mapping_row, (key, encoded_code, code_type, encode_value(text, "string")))

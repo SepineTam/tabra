@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
+from ._dates import DateErrors, DatePrecision
 from .metadata import VariableMetadata
 from .summary import VariableSummary
 from .variable import Variable
@@ -264,6 +265,11 @@ class Table:
     def get_variable(self, name: Hashable) -> Variable:
         """按名称取出一列的副本。修改副本的变量名或值标签不会写回表中。"""
         return self._variables[self._column_position(name)].copy()
+
+    def as_date(self, name: Hashable, precision: DatePrecision, *, format: str | None, errors: DateErrors) -> None:
+        """全部值和标签验证成功后，在原有位置替换这一列，匹配键引用同一位置。"""
+        position = self._column_position(name)
+        self._variables[position] = self._variables[position].as_date(precision, format=format, errors=errors)
 
     def _select_variables(self, names: Hashable | list[Hashable] | None) -> list[Variable]:
         """省略名称时按原顺序选取所有列，指定名称时沿用取列的唯一性检查。"""

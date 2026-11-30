@@ -264,7 +264,10 @@ class NativeIO(IOBase):
         for i, (name, item) in enumerate(zip(columns, schema["variables"], strict=True)):
             series = read_column(archive, f"data/var{i}", item["storage"])
             kind = VariableType.from_series(series)
-            if len(series) != rows or item["type"] != kind.value:
+            # 早期 v1 以原始数值家族标记 0/1 列。只接受与实际存储匹配的旧标记。
+            legacy_indicator = (kind is VariableType.boolean and item["type"] != kind.value
+                                and item["type"] == VariableType.storage_family(series).value)
+            if len(series) != rows or (item["type"] != kind.value and not legacy_indicator):
                 raise ValueError(f"Column length or type mismatch at position {i}")
             label = item["label"]
             if label is not None and not isinstance(label, str):
