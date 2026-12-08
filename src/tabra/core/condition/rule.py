@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping
+from itertools import product
 import operator
 from typing import Self
 
@@ -22,7 +23,7 @@ from ...data.dataset import Dataset
 from ..calculate._evaluation import ValueEvaluation
 from ..calculate._syntax import COMPARISON_METHOD, is_missing_literal
 from ._bindings import choice_values, column_predicate, compatible_kinds, condition_operand
-from ._syntax import parse_condition
+from ._syntax import bind_prefixes, matching_names, parse_condition, prefixes
 from .errors import ConditionColumnError, ConditionParameterError, ConditionSyntaxError, ConditionTypeError
 
 
@@ -69,8 +70,6 @@ class _Evaluation(ValueEvaluation):
 
     def predicate(self, node: ast.expr) -> pd.Series:
         """按表达式树组合 pandas 可空布尔列，同时保留与、或、非的三值逻辑。"""
-        if isinstance(node, ast.Name):
-            return column_predicate(self._column_values(node.id))
         if isinstance(node, ast.UnaryOp):
             return ~self.predicate(node.operand)
         if isinstance(node, ast.BoolOp):
@@ -79,6 +78,17 @@ class _Evaluation(ValueEvaluation):
             for child in node.values[1:]:
                 result = combine(result, self.predicate(child))
             return result
+        if patterns := prefixes(node):
+            try:
+                matches = [matching_names(self.data._table.columns, prefix) for prefix in patterns]
+            except KeyError as error:
+                raise ConditionColumnError(error.args[0]) from error
+            selected = pd.Series(True, index=self.index, dtype="boolean")
+            for names in product(*matches):
+                selected &= self.predicate(bind_prefixes(node, dict(zip(patterns, names, strict=True))))
+            return selected
+        if isinstance(node, ast.Name):
+            return column_predicate(self._column_values(node.id))
         if isinstance(node, ast.Call):
             return self._raw_values(node.args[0]).isna().astype("boolean")
         if isinstance(node, ast.Compare):
@@ -99,11 +109,13 @@ class Condition:
     单个 = 表示赋值，在条件中会报错。missing(收入) 与 收入 == missing 都选缺失行，
     加引号的 "missing" 是文字。列名包含空格或运算符时可用反引号括住。
 
-    支持四则运算和嵌套的 ln(x)、log(x)、exp(x)。ln 和 log 都取自然对数，
+    支持四则、整除、取余、幂和已注册函数的嵌套，如 sqrt(abs(x)) 或 median(x)。
+    ln 和 log 都取自然对数，log10 取十进对数。
     exp 计算 e 的 x 次方。对非正数取对数或指数溢出时，该行的函数值为缺失。
     支持链式比较、in / not in 以及括号。普通比较在缺失行得到
     未知，依次完成非、与、或之后才将剩余的未知转为 False。两条已建好的条件
     可以用 &、|、~ 组合，evaluate(tab.data) 返回与行号对齐的布尔 Series。
+    age_* > 18 要求每个 age_ 前缀列均通过该比较，零匹配报错。
 
     date(2025)、date("2025Q1")、date("2025-03") 生成相应精度的日历期间。
     date("2025-03-01") 表示当日零点，可以同无时区的日期时间列比较。
@@ -150,6 +162,12 @@ class Condition:
     def __bool__(self) -> bool:
         """防止 Python 的标量 if、and 或 or 意外丢弃一部分逐行条件。"""
         raise ConditionTypeError("A Condition is row-wise. Use &, | or ~, then evaluate(dataset)")
+
+    def __eq__(self, other: object) -> bool:
+        """阻止未求值的行条件经对象比较变为单个 True/False 再广播写入。"""
+        raise ConditionTypeError("Use the Condition directly as a row mask, or compare its evaluate(data) result")
+
+    __ne__ = __eq__
 
     def evaluate(self, data: Dataset, *, params: Mapping[str, object] | None = None) -> pd.Series:
         """返回逐行布尔列。@name 从 params 取值，普通名称始终查找数据列。"""

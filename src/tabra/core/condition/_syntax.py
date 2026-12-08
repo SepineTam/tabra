@@ -10,6 +10,7 @@
 """条件入口增加逐行比较、逻辑运算和历史 if 前缀的兼容提示。"""
 
 import ast
+from copy import deepcopy
 import warnings
 
 from ..calculate._syntax import (
@@ -73,8 +74,31 @@ def parse_condition(expression: str) -> ast.expr:
         raise ConditionSyntaxError("Expected a condition after 'if'" if expression.strip() else "Empty condition")
 
     try:
-        return parse_tokens(expression, tokens, _check_predicate)
+        return parse_tokens(expression, tokens, _check_predicate, wildcard_columns=True)
     except ExpressionSyntaxError as error:
         raise ConditionSyntaxError(str(error)) from error
     except ExpressionTypeError as error:
         raise ConditionTypeError(str(error)) from error
+
+
+def prefixes(node: ast.expr) -> tuple[str, ...]:
+    """按首次出现顺序提取不重复的列前缀，反引号中的星号是列名原文。"""
+    return tuple(dict.fromkeys(part.wildcard_prefix for part in ast.walk(node) if hasattr(part, "wildcard_prefix")))
+
+
+def bind_prefixes(node: ast.expr, replacements: dict[str, str]) -> ast.expr:
+    """在条件副本上绑定匹配的列，原条件可在另一张表上重新使用。"""
+    result = deepcopy(node)
+    for part in ast.walk(result):
+        if hasattr(part, "wildcard_prefix"):
+            part.id = replacements[part.wildcard_prefix]
+            del part.wildcard_prefix
+    return result
+
+
+def matching_names(columns, prefix: str) -> list[str]:
+    """解析 prefix_*；没有匹配列时报告具体模式。"""
+    matches = [name for name in columns if isinstance(name, str) and name.startswith(prefix)]
+    if not matches:
+        raise KeyError(f"No columns match {prefix + '*'!r}")
+    return matches

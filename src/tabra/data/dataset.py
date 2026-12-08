@@ -12,7 +12,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Hashable, Mapping
 from types import FrameType
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 import pandas as pd
 
@@ -22,7 +22,7 @@ from ._reshape import Reshape
 from ._transform import Columns, Selection, grouped_rows, keys_at, positions, projected
 from ._dates import DateErrors, DatePrecision
 from .metadata import VariableMetadata
-from .summary import VariableSummary
+from .summary import VariableSummary, numeric_sample
 from .table import ColumnILoc, Table
 from .types import VariableType
 from .variable import Variable
@@ -185,6 +185,64 @@ class Dataset(Selection, Cleaning, Combination, Reshape):
         """返回符合条件的观测行数。省略条件时也计入含缺失值的行。"""
         mask = self._sample_mask(condition, params)
         return self.observations if mask is None else int(mask.sum())
+
+    def tabulate(
+        self, var: Hashable, by: Hashable | None = None, *, sort: bool = False, missing: bool = False,
+        condition: Condition | None = None, params: Mapping[str, object] | None = None,
+    ) -> pd.DataFrame:
+        """统计原始取值。单列返回 value、frequency 两列，提供 by 时返回行列交叉表。
+
+        missing=True 将不同缺失标记归入同一组。sort=True 按频数（二维时按各轴合计）降序；
+        平手按原码排列，无法比较的混合类型按首次出现顺序。条件先于分组求值。
+        """
+        from .frequencies import frequency_table
+
+        variables = self._table._select_variables([var] if by is None else [var, by])
+        mask = self._sample_mask(condition, params)
+        return frequency_table(variables[0], None if by is None else variables[1], mask, sort=sort, missing=missing)
+
+    def corr(
+        self, variables: Hashable | list[Hashable] | None = None, *,
+        method: Literal["pearson", "spearman", "kendall"] = "pearson",
+        condition: Condition | None = None, params: Mapping[str, object] | None = None,
+    ) -> pd.DataFrame:
+        """计算相关矩阵。每对列使用共同有效的有限观测，常量列的相关系数为缺失。"""
+        if method not in ("pearson", "spearman", "kendall"):
+            raise ValueError("method must be 'pearson', 'spearman' or 'kendall'")
+        return self._pairwise(variables, condition, params, method)
+
+    def cov(
+        self, variables: Hashable | list[Hashable] | None = None, *,
+        condition: Condition | None = None, params: Mapping[str, object] | None = None,
+    ) -> pd.DataFrame:
+        """计算样本协方差矩阵，每对列至少需要两个共同有效的有限观测，分母为 n−1。"""
+        return self._pairwise(variables, condition, params, "cov")
+
+    def _pairwise(
+        self, variables: Hashable | list[Hashable] | None, condition: Condition | None,
+        params: Mapping[str, object] | None, method: Literal["pearson", "spearman", "kendall", "cov"],
+    ) -> pd.DataFrame:
+        """省略变量时选取数值列。显式指定列时接受全缺失列，并检查其它列的类型。"""
+        from .statistics import pairwise_matrix
+
+        numeric = []
+        for column in self._table._select_variables(variables):
+            kind = column.dtype
+            if kind is VariableType.other:
+                try:
+                    numeric_sample(column.values)
+                except TypeError:
+                    pass
+                else:
+                    numeric.append(column)
+                    continue
+            if kind in (VariableType.boolean, VariableType.integer, VariableType.float, VariableType.decimal):
+                numeric.append(column)
+            elif variables is not None:
+                if not column.values.isna().all():
+                    raise TypeError(f"Expected a real-valued column, got {column.name!r}")
+                numeric.append(column)
+        return pairwise_matrix(numeric, self._sample_mask(condition, params), method)
 
     def head(self, n: int = 5) -> pd.DataFrame:
         """返回前 n 行的 DataFrame，负数表示省略末尾相应行数。"""

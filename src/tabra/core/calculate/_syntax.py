@@ -14,6 +14,7 @@ from collections.abc import Callable
 import re
 
 from ...data._dates import calendar_value
+from ._builtins import PORTABLE_HELPERS
 from ._values import scalar_value
 from .errors import ExpressionSyntaxError, ExpressionTypeError
 from .registry import FunctionSpec, lookup
@@ -25,7 +26,7 @@ _TOKEN = re.compile(
     r"|@(?P<parameter>[^\W\d]\w*)"
     r"|(?P<number>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
     r"|(?P<name>[^\W\d]\w*)"
-    r"|(?P<operator>==|!=|<=|>=|\*\*|[=<>~&|+*/^(),\[\]\-])"
+    r"|(?P<operator>==|!=|<=|>=|\*\*|//|[=<>~&|+*/%^(),\[\]\-])"
     r"|(?P<space>\s+)|(?P<invalid>.)"
 )
 _OPERATORS = {"&": "and", "|": "or", "~": "not", "^": "**"}
@@ -35,7 +36,10 @@ COMPARISON_METHOD = {
     ast.Eq: "eq", ast.Is: "eq", ast.NotEq: "ne", ast.IsNot: "ne",
     ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge",
 }
-ARITHMETIC_METHOD = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "truediv", ast.Pow: "pow"}
+ARITHMETIC_METHOD = {
+    ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "truediv",
+    ast.FloorDiv: "floordiv", ast.Mod: "mod", ast.Pow: "pow",
+}
 
 
 def is_missing_literal(node: ast.expr) -> bool:
@@ -53,8 +57,10 @@ def literal(node: ast.expr) -> str | bool | int | float:
     raise ExpressionSyntaxError("An 'in' list may contain only literal strings, numbers or booleans")
 
 
-def literal_kind(value: str | bool | int | float) -> str:
+def literal_kind(value: str | bool | int | float | None) -> str:
     """把字面量归为文字、布尔或数值，避免将文本编号隐式转成数值。"""
+    if value is None:
+        return "null"
     if isinstance(value, str):
         return "string"
     return "boolean" if isinstance(value, bool) else "number"
@@ -105,10 +111,16 @@ def _uses_column(node: ast.expr) -> bool:
 
 def _check_call(node: ast.Call, spec: FunctionSpec) -> None:
     """检查统一的单列函数签名；输入是否为数值留到绑定具体变量时判断。"""
-    if len(node.args) != 1 or node.keywords:
+    if spec.name == "round" and len(node.args) == 2 and not node.keywords:
+        digits = node.args[1]
+        if parameter_name(digits) is None:
+            value = digits.operand if isinstance(digits, ast.UnaryOp) and isinstance(digits.op, (ast.UAdd, ast.USub)) else digits
+            if not isinstance(value, ast.Constant) or type(value.value) is not int:
+                raise ExpressionTypeError("round() requires integer decimal places or an @parameter")
+    elif len(node.args) != 1 or node.keywords:
         raise ExpressionSyntaxError(f"{spec.name}() requires exactly one argument")
     arg = node.args[0]
-    check_operand(arg)
+    check_operand(arg, allow_missing=True)
     if spec.kind == "aggregate" and not _uses_column(arg):
         raise ExpressionSyntaxError(f"{spec.name}() requires a column or column expression")
 
@@ -120,7 +132,7 @@ def choice_kind(node: ast.expr) -> str | None:
     spec = registered_call(node)
     if spec is not None and spec.kind == "aggregate":
         _check_call(node, spec)
-        return "number" if spec.name == "mean" else None
+        return "number" if spec.name in PORTABLE_HELPERS else None
     if is_date_call(node):
         if len(node.args) != 1 or node.keywords:
             raise ExpressionSyntaxError("Use date(value) with one ISO literal or @parameter")
@@ -137,7 +149,7 @@ def choice_kind(node: ast.expr) -> str | None:
     return literal_kind(literal(node))
 
 
-def check_operand(node: ast.expr) -> None:
+def check_operand(node: ast.expr, *, allow_missing: bool = False) -> None:
     """检查比较两侧的列名、常量、算术和单参数数值函数，允许嵌套。"""
     if isinstance(node, ast.Name):
         return
@@ -148,15 +160,15 @@ def check_operand(node: ast.expr) -> None:
     if spec is not None:
         _check_call(node, spec)
         return
-    if isinstance(node, ast.Constant) and not is_missing_literal(node):
+    if isinstance(node, ast.Constant) and (allow_missing or not is_missing_literal(node)):
         scalar_value(node.value)
         return
     if isinstance(node, ast.BinOp) and type(node.op) in ARITHMETIC_METHOD:
-        check_operand(node.left)
-        check_operand(node.right)
+        check_operand(node.left, allow_missing=True)
+        check_operand(node.right, allow_missing=True)
         return
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        check_operand(node.operand)
+        check_operand(node.operand, allow_missing=True)
         return
     raise ExpressionSyntaxError("Expected a column name, a literal or a numeric expression")
 
@@ -168,13 +180,18 @@ def tokens_for(expression: str) -> list[re.Match[str]]:
 
 def parse_tokens(
     expression: str, tokens: list[re.Match[str]], validate: Callable[[ast.expr], None],
+    *, wildcard_columns: bool = False,
 ) -> ast.expr:
     """保留真实列名，统一运算符优先级，再按入口检查可接受的表达式。"""
     if not tokens:
         raise ExpressionSyntaxError("Empty expression")
     parts: list[str] = []
     names: dict[str, str] = {}
+    patterns = set()
+    skip = -1
     for position, token in enumerate(tokens):
+        if position == skip:
+            continue
         text = token[0]
         if token.lastgroup == "string" and position and tokens[position - 1].lastgroup == "string":
             raise ExpressionSyntaxError(f"Adjacent strings at character {token.start() + 1}: missing comma or operator")
@@ -202,12 +219,21 @@ def parse_tokens(
             # 使用临时标识符，让包含空格、关键字或特殊 Unicode 字符的真实列名原样保留。
             identifier = f"col_{position}"
             names[identifier] = token["column"].replace("``", "`") if token.lastgroup == "column" else text
+            if (wildcard_columns and token.lastgroup == "name" and text.endswith("_")
+                    and position + 1 < len(tokens) and tokens[position + 1][0] == "*"
+                    and token.end() == tokens[position + 1].start()
+                    and (position + 2 == len(tokens) or tokens[position + 2][0] in {
+                        ">", ">=", "<", "<=", "==", "!=", "is", "not", "in", ")", "and", "or", "|", "&", ",",
+                        "+", "-", "*", "/", "//", "%", "^", "**",
+                    })):
+                patterns.add(identifier)
+                skip = position + 1
             parts.append(identifier)
         elif text == "is" and parts[-1:] == ["not"]:
             parts[-1:] = ["is", "not"]
         else:
             parts.append(_OPERATORS.get(text, text))
-    if parts[-1] in {"==", "!=", "<", ">", "<=", ">=", "is", "in", "not", "and", "or", "+", "-", "*", "/", "**"}:
+    if parts[-1] in {"==", "!=", "<", ">", "<=", ">=", "is", "in", "not", "and", "or", "+", "-", "*", "/", "//", "%", "**"}:
         raise ExpressionSyntaxError(f"Missing operand after {tokens[-1][0]!r} in {expression!r}")
     try:
         tree = ast.parse(" ".join(parts), mode="eval").body
@@ -216,5 +242,7 @@ def parse_tokens(
     validate(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id in names:
+            if node.id in patterns:
+                node.wildcard_prefix = names[node.id]
             node.id = names[node.id]
     return tree

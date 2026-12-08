@@ -19,10 +19,15 @@ from textwrap import indent
 import pandas as pd
 
 from ...data._dates import calendar_value, date_value, period_text
-from ...data.operations import apply_numeric_function, arithmetic_values, real_power, sparse_values
-from ...data.summary import column_mean, decimal_precision, numeric_mean, numeric_sample
+from ...data.operations import (
+    apply_numeric_function, arithmetic_values, decimal_arithmetic, sparse_values, unary_values, wide_integer_divide,
+)
+from ...data.summary import numeric_mean
 from ...data.types import is_boolean_variable
-from ..calculate._builtins import PORTABLE_HELPERS, exponential, natural_log
+from ..calculate._builtins import (
+    PORTABLE_HELPERS, column_sd, column_total, column_variance, exact_unary, numeric_sample, round_column, round_down, round_up,
+    sample_dispersion,
+)
 from ..calculate._syntax import (
     ARITHMETIC_METHOD, COMPARISON_METHOD, bound_source, is_date_call, is_missing_literal, literal, literal_kind,
     parameter_name, registered_call,
@@ -30,6 +35,20 @@ from ..calculate._syntax import (
 from ..calculate._values import _prepare_column, call_custom, parameter, scalar_value
 from ..calculate.registry import FunctionSpec
 from ._bindings import choice_values, column_predicate, compatible_kinds, condition_operand
+from ._syntax import bind_prefixes, matching_names, prefixes
+
+
+_STATISTIC_IMPORTS = {
+    numeric_mean: ("from decimal import localcontext", "from math import inf", "from statistics import mean"),
+    column_total: ("from decimal import localcontext", "from fractions import Fraction", "from math import inf, fsum"),
+    sample_dispersion: ("from collections.abc import Callable", "from math import inf"),
+    exact_unary: ("from collections.abc import Callable",),
+    column_sd: ("from statistics import stdev",),
+    column_variance: ("from statistics import variance",),
+    round_down: ("from math import floor",),
+    round_up: ("from math import ceil",),
+    round_column: ("from decimal import ROUND_HALF_EVEN, localcontext",),
+}
 
 
 @dataclass(frozen=True)
@@ -41,7 +60,7 @@ class _Value:
     source: str
 
 
-def _constant(value: str | int | float | bool) -> str:
+def _constant(value: str | int | float | bool | None) -> str:
     """生成 Python 字面量，特别处理解析科学计数法后超出浮点范围的常量。"""
     if isinstance(value, float) and abs(value) == float("inf"):
         return f"float({str(value)!r})"
@@ -73,13 +92,13 @@ class _PandasCode:
         """数据相关的类型检查在生成代码运行时进行。"""
         self.lines.extend([f"if {test}:", f"    raise TypeError({error!r})"])
 
-    def call_function(self, spec: FunctionSpec, arg: ast.expr) -> str:
+    def call_function(self, spec: FunctionSpec, arg: ast.expr, *options: str) -> str:
         """内置函数随源码导出；外部函数使用显式传入的函数表。"""
         self.uses_positions = True
         values = self.operand(arg, typed=False).values
         if spec.name in PORTABLE_HELPERS:
             self.helpers.update(PORTABLE_HELPERS[spec.name])
-            return f"{spec.implementation.__name__}({values})"
+            return f"{spec.implementation.__name__}({', '.join((values, *options))})"
         self.helpers.add(call_custom)
         return f"call_custom(functions[{spec.name!r}], {spec.name!r}, {spec.kind!r}, {values})"
 
@@ -127,7 +146,8 @@ class _PandasCode:
             result = _Value(values, repr(literal_kind(node.value)), text)
         elif (spec := registered_call(node)) is not None and spec.kind == "elementwise":
             self.helpers.add(_prepare_column)
-            pair = self.assign("computed", f"_prepare_column({self.call_function(spec, node.args[0])})")
+            options = [self.bound(arg) for arg in node.args[1:]]
+            pair = self.assign("computed", f"_prepare_column({self.call_function(spec, node.args[0], *options)})")
             result = _Value(f"{pair}[0]", f"{pair}[1]", f"{spec.name}(...)")
         elif isinstance(node, ast.Call):
             self.helpers.add(scalar_value)
@@ -136,17 +156,17 @@ class _PandasCode:
             result = _Value(values, f"{pair}[1]", bound_source(node))
         elif isinstance(node, ast.UnaryOp):
             child = self.operand(node.operand)
-            self.reject_if(f"{child.kind} not in ('number', 'indicator', 'null')", f"Expected a number in {child.source!r}")
-            expression = child.values if isinstance(node.op, ast.UAdd) else f"(-{child.values}.dropna()).reindex(rows)"
+            self.reject_if(f"{child.kind} not in ('number', 'indicator', 'boolean', 'null')", f"Expected a number in {child.source!r}")
+            self.helpers.add(unary_values)
+            expression = f"unary_values({child.values}, negative={isinstance(node.op, ast.USub)})"
             result = _Value(self.assign("value", expression), "'number'", child.source)
         elif isinstance(node, ast.BinOp):
             left, right = self.operand(node.left), self.operand(node.right)
-            self.reject_if(f"not {{{left.kind}, {right.kind}}} <= {{'number', 'indicator', 'null'}}",
+            self.reject_if(f"not {{{left.kind}, {right.kind}}} <= {{'number', 'indicator', 'boolean', 'null'}}",
                          f"Arithmetic requires numbers in {left.source!r} and {right.source!r}")
             self.helpers.add(arithmetic_values)
             method = ARITHMETIC_METHOD[type(node.op)]
-            if method == "pow":
-                self.helpers.add(real_power)
+            self.helpers.update((decimal_arithmetic, wide_integer_divide))
             expression = f"arithmetic_values({left.values}, {right.values}, {method!r})"
             result = _Value(self.assign("value", expression), "'number'", "arithmetic expression")
         else:
@@ -201,39 +221,43 @@ class _PandasCode:
             return "(" + " & ".join(parts) + ")" if len(parts) > 1 else parts[0]
         raise TypeError(f"Unexpected predicate: {type(node).__name__}")
 
-    def render(self, tree: ast.expr) -> str:
+    def render(self, tree: ast.expr, *, leaf: str | None = None, dynamic: dict[str, int] | None = None) -> str:
         """生成完整的代码块，内部按位置运算，结果重新使用 df 的原始行索引。"""
         expression = self.predicate(tree)
         prelude = ["import pandas as pd"]
         if self.typed_columns:
             self.helpers.add(condition_operand)
         if condition_operand in self.helpers:
-            self.helpers.add(_prepare_column)
+            self.helpers.update((_prepare_column, is_boolean_variable))
         if _prepare_column in self.helpers:
-            self.helpers.update((scalar_value, is_boolean_variable))
+            self.helpers.add(scalar_value)
         if column_predicate in self.helpers:
             self.helpers.add(is_boolean_variable)
         if self.helpers.intersection((is_boolean_variable, numeric_sample, _prepare_column)):
             self.helpers.add(sparse_values)
         if calendar_value in self.helpers or scalar_value in self.helpers:
             prelude.append("import datetime as dt")
-        if self.helpers.intersection((calendar_value, scalar_value, apply_numeric_function, arithmetic_values, numeric_sample)):
+        numeric_helpers = (calendar_value, scalar_value, numeric_sample, apply_numeric_function,
+                           arithmetic_values, unary_values)
+        if self.helpers.intersection(numeric_helpers):
             prelude.extend(["from decimal import Decimal", "import numpy as np"])
         if arithmetic_values in self.helpers:
-            prelude.append("import operator")
+            prelude.extend(["import operator", "from decimal import localcontext"])
         if calendar_value in self.helpers:
             prelude.append("import re")
         if parameter in self.helpers:
             prelude.append("from collections.abc import Mapping")
         if call_custom in self.helpers:
             prelude.extend(["from collections.abc import Callable", "from copy import deepcopy"])
-        if numeric_mean in self.helpers:
-            prelude.extend(["from decimal import localcontext", "from math import inf", "from statistics import mean"])
-        for helper in (calendar_value, date_value, parameter, scalar_value, choice_values, is_boolean_variable,
-                       column_predicate, compatible_kinds,
-                       sparse_values, numeric_sample, decimal_precision, numeric_mean, column_mean,
-                       _prepare_column, condition_operand, apply_numeric_function, real_power, arithmetic_values,
-                       natural_log, exponential, call_custom):
+        for helper, imports in _STATISTIC_IMPORTS.items():
+            if helper in self.helpers:
+                prelude.extend(imports)
+        prelude = list(dict.fromkeys(prelude))
+        builtins = (fn for helpers in PORTABLE_HELPERS.values() for fn in helpers)
+        ordered = (calendar_value, date_value, parameter, scalar_value, choice_values, sparse_values, is_boolean_variable,
+                   column_predicate, compatible_kinds, _prepare_column, condition_operand, apply_numeric_function,
+                   decimal_arithmetic, wide_integer_divide, unary_values, arithmetic_values, call_custom, *builtins)
+        for helper in dict.fromkeys(ordered):
             if helper in self.helpers:
                 prelude.extend(["", getsource(helper).rstrip()])
         body = ["rows = pd.RangeIndex(len(df))"] if self.uses_positions else []
@@ -242,18 +266,23 @@ class _PandasCode:
                          "    raise ValueError('A condition column name must identify a complete column')"])
         for name, column in self.columns.items():
             var = column.values
+            key = f"keys[{dynamic[name]}]" if dynamic and name in dynamic else repr(name)
             body.extend([
-                f"{var} = df[{name!r}]",
+                f"{var} = df[{key}]",
                 f"if not isinstance({var}, pd.Series):",
                 f"    raise ValueError({f'Expected one column named {name!r}'!r})",
-                f"if not isinstance({var}.name, str) or {var}.name != {name!r}:",
-                f"    raise KeyError({name!r})",
+                f"if not isinstance({var}.name, str) or {var}.name != {key}:",
+                f"    raise KeyError({key})",
             ])
             if self.uses_positions:
                 body.append(f"{var} = {var}.reset_index(drop=True)")
             if name in self.typed_columns:
                 body.append(f"values_{var}, {column.kind} = condition_operand({var})")
         body.extend(self.lines)
+        if leaf is not None:
+            body.append(f"return ({expression}).astype('boolean').set_axis(df.index).rename(None)")
+            return "\n".join([*prelude, "", f"def {leaf}(df, params, functions, keys):",
+                              indent("\n".join(body), "    ")])
         body.extend([f"selected = {expression}",
                      "return selected.fillna(False).astype(bool).set_axis(df.index).rename(None)"])
         arguments = "df, params" if parameter in self.helpers else "df"
@@ -265,4 +294,50 @@ class _PandasCode:
 
 def pandas_code(tree: ast.expr) -> str:
     """只转写解析器已验证的节点，不执行表达式或读取用户的 DataFrame。"""
-    return _PandasCode().render(tree)
+    if not prefixes(tree):
+        return _PandasCode().render(tree)
+    definitions = ["import pandas as pd", "from itertools import product", getsource(matching_names)]
+    body = []
+    required = set()
+
+    def branch(node: ast.expr) -> str:
+        """组合逻辑节点，在每个原子条件上展开通配符并保留未知值。"""
+        if isinstance(node, ast.BoolOp):
+            joiner = " & " if isinstance(node.op, ast.And) else " | "
+            return "(" + joiner.join(branch(child) for child in node.values) + ")"
+        if isinstance(node, ast.UnaryOp):
+            return f"(~{branch(node.operand)})"
+        patterns = prefixes(node)
+        reserved = {part.id for part in ast.walk(node) if isinstance(part, ast.Name)}
+        replacements = {}
+        for i, prefix in enumerate(patterns):
+            key = f"wildcard_{i}"
+            while key in reserved:
+                key += "_"
+            replacements[prefix] = key
+            reserved.add(key)
+        slot = len(body)
+        atom = f"condition_part_{slot}"
+        renderer = _PandasCode()
+        definitions.append(renderer.render(bind_prefixes(node, replacements), leaf=atom,
+                                           dynamic={k: i for i, k in enumerate(replacements.values())}))
+        required.update(renderer.helpers)
+        result = f"part_{slot}"
+        if patterns:
+            choices = ", ".join(f"matching_names(df.columns, {p!r})" for p in patterns)
+            body.extend([f"{result} = pd.Series(True, index=df.index, dtype='boolean')",
+                         f"for keys in product({choices}):",
+                         f"    {result} &= {atom}(df, params, functions, keys)"])
+        else:
+            body.append(f"{result} = {atom}(df, params, functions, ())")
+        return result
+
+    expression = branch(tree)
+    body.append(f"return ({expression}).fillna(False).astype(bool).rename(None)")
+    passed = ["df"]
+    if parameter in required:
+        passed.append("params=params")
+    if call_custom in required:
+        passed.append("functions=functions")
+    return "\n\n".join([*definitions, "def condition_mask(df, params=None, functions=None):\n" +
+                        indent("\n".join(body), "    "), f"mask = condition_mask({', '.join(passed)})"])

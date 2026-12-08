@@ -39,7 +39,7 @@ def missing_capable(values: pd.Series) -> pd.Series:
 
 def apply_numeric_function(values: pd.Series, kind: str, function: np.ufunc) -> pd.Series:
     """逐行计算实数函数；对数无定义或结果溢出时，该行保留为缺失。"""
-    if kind not in ("number", "null"):
+    if kind not in ("number", "boolean", "null"):
         raise TypeError(f"Expected a numeric function argument, got {kind}")
     raw = values.to_numpy(dtype=object, na_value=np.nan)
     with np.errstate(divide="ignore", invalid="ignore", over="ignore", under="ignore"):
@@ -49,58 +49,133 @@ def apply_numeric_function(values: pd.Series, kind: str, function: np.ufunc) -> 
             # 任意长整数转 float 可能抛错；经 Decimal 转换只让该数饱和为对应符号的无穷。
             numbers = np.fromiter((float(Decimal(v)) if isinstance(v, int) else float(v) for v in raw), dtype=float)
         result = function(numbers)
-        if function is np.log:
-            # 极大整数和极小的正 Decimal 自身可能超出双精度，其对数通常仍可表示。
-            edges = np.flatnonzero((numbers < np.finfo(float).tiny) | np.isposinf(numbers))
-            for pos in edges[raw[edges] > 0]:
+        if function in (np.log, np.log10, np.sqrt):
+            # 转成 float 后可能先溢出或下溢，但原数的对数或平方根仍在可表示范围内。
+            edges = np.flatnonzero((np.abs(numbers) < np.finfo(float).tiny) | np.isposinf(numbers))
+            for pos in edges:
                 value = raw[pos]
-                if isinstance(value, (int, Decimal)):
-                    result[pos] = float(Decimal(value).ln())
-                elif isinstance(value, np.floating):
-                    result[pos] = np.log(value)
+                if value < 0:
+                    result[pos] = np.nan
+                elif value > 0 and isinstance(value, (int, Decimal)):
+                    exact = Decimal(value)
+                    if function is np.sqrt:
+                        result[pos] = float(exact.sqrt())
+                    elif function is np.log10:
+                        result[pos] = float(exact.log10())
+                    else:
+                        result[pos] = float(exact.ln())
+                elif value > 0 and isinstance(value, np.floating):
+                    result[pos] = function(value)
     result[~np.isfinite(result)] = np.nan
     return pd.Series(result, index=values.index)
 
 
-def real_power(base: object, exponent: object) -> object:
-    """计算一个实数幂。整数幂保留精度，零的负次幂、非实数及溢出结果记缺失。"""
-    if isinstance(base, Decimal) and isinstance(exponent, (float, np.floating)):
-        exponent = Decimal.from_float(float(exponent))
-    elif isinstance(exponent, Decimal) and isinstance(base, (float, np.floating)):
-        base = Decimal.from_float(float(base))
-    if exponent == 0:
-        return 1
+def decimal_arithmetic(left: Decimal, right: Decimal, method: str) -> Decimal:
+    """保留十进制数有效位；整除、取余按向下取整，非终止商使用工作精度。"""
+    operation = getattr(operator, method)
+    if method == "pow" and right == 0:
+        return Decimal(1)
+    if not left.is_finite() or not right.is_finite():
+        return operation(left, right)
+    a, b = left.as_tuple(), right.as_tuple()
+    if method in {"add", "sub", "floordiv", "mod"}:
+        digits = max(left.adjusted(), right.adjusted()) - min(a.exponent, b.exponent) + 2
+    elif method == "mul":
+        digits = len(a.digits) + len(b.digits)
+    elif method == "pow" and right > 0 and right == right.to_integral_value() and left.copy_abs() not in (0, 1):
+        digits = len(a.digits) * int(right)
+    else:
+        digits = max(len(a.digits), len(b.digits)) + 2
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, digits)
+        if method in {"floordiv", "mod"}:
+            quotient, remainder = divmod(left, right)
+            if remainder and (remainder < 0) != (right < 0):
+                quotient -= 1
+                remainder += right
+            return quotient if method == "floordiv" else remainder
+        return operation(left, right)
+
+
+def unary_values(values: pd.Series, *, negative: bool) -> pd.Series:
+    """一元算术把布尔值解释为 0/1；Decimal 改符号时保留全部有效位。"""
+    original = values.dropna()
+    if pd.api.types.infer_dtype(original) == "boolean":
+        original = original.astype("int8").astype(object)
+    if not negative:
+        return original.reindex(values.index)
+    if pd.api.types.infer_dtype(original) in {"integer", "floating"}:
+        return (-original).reindex(values.index)
+    transformed = [value.copy_negate() if isinstance(value, Decimal) else -value for value in original]
+    return pd.Series(transformed, index=original.index, dtype=object).reindex(values.index)
+
+
+def wide_integer_divide(left: int, right: int) -> int | float | Decimal:
+    """正常返回真除结果；若舍入到相邻整数或溢出，恢复准确的整数或 Decimal 商。"""
+    whole, remainder = divmod(left, right)
     try:
-        value = base ** exponent
-    except (ValueError, ArithmeticError):
-        return np.nan
-    if isinstance(value, complex) or (isinstance(value, (float, np.floating)) and not np.isfinite(value)):
-        return np.nan
-    if isinstance(value, Decimal) and not value.is_finite():
-        return np.nan
-    return value
+        approx = left / right
+    except OverflowError:
+        approx = None
+    if not remainder:
+        return approx if approx == whole else whole
+    if approx is not None and whole < approx < whole + 1:
+        return approx
+    numerator = Decimal(left)
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, numerator.adjusted() + 2)
+        return numerator / Decimal(right)
 
 
 def arithmetic_values(left: pd.Series, right: pd.Series, method: str) -> pd.Series:
-    """按行做算术，跳过缺失和零除；整数幂在 Python 整数上计算，避免窄位宽回绕。"""
+    """逐行计算实数算术。整数使用 Python 精度，零除、非实数及浮点溢出在该行置缺。"""
     valid = left.notna() & right.notna()
-    if method == "truediv":
+    if method in {"truediv", "floordiv", "mod"}:
         valid &= right.ne(0)
     first, second = left[valid], right[valid]
-    if method == "pow":
-        powers = [real_power(a, b) for a, b in zip(first, second, strict=True)]
-        return pd.Series(powers, index=first.index, dtype=object).reindex(left.index)
-    try:
-        calculated = getattr(first, method)(second)
-    except TypeError:
-        # Python 禁止 float 与 Decimal 直接运算。只为混合的那一对转换浮点数。
-        operation = getattr(operator, method)
-        paired = []
-        for a, b in zip(first, second, strict=True):
-            if isinstance(a, Decimal) and isinstance(b, (float, np.floating)):
-                b = Decimal.from_float(float(b))
-            elif isinstance(b, Decimal) and isinstance(a, (float, np.floating)):
-                a = Decimal.from_float(float(a))
-            paired.append(operation(a, b))
-        calculated = pd.Series(paired, index=first.index, dtype=object)
-    return calculated.astype(object).reindex(left.index)
+    operation = getattr(operator, method)
+    name = left.name if left.name == right.name else None
+    left_kind = pd.api.types.infer_dtype(first, skipna=False)
+    right_kind = pd.api.types.infer_dtype(second, skipna=False)
+    kinds = {left_kind, right_kind}
+    if kinds == {"integer"} and method in {"add", "sub", "mul", "floordiv", "mod"}:
+        # 两列已装箱为 Python 整数，逐元素运算不会发生定宽整数回绕。
+        return operation(first, second).reindex(left.index)
+    if kinds <= {"integer", "floating"} and ("floating" in kinds or method == "truediv"):
+        # longdouble 精度高于双精度的平台上，由 NumPy 按真实标量推断共同浮点宽度。
+        extended = np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant
+        a_array = np.asarray(first.tolist()) if left_kind == "integer" or extended else first.to_numpy(dtype=float)
+        b_array = np.asarray(second.tolist()) if right_kind == "integer" or extended else second.to_numpy(dtype=float)
+        fast = a_array.dtype.kind in "iuf" and b_array.dtype.kind in "iuf"
+        for array, kind in ((a_array, left_kind), (b_array, right_kind)):
+            if kind == "integer" and (array.dtype.kind not in "iu" or
+                                      int(array.min()) < -(2**53) or int(array.max()) > 2**53):
+                fast = False
+        if fast:
+            with np.errstate(all="ignore"):
+                calculated = operation(a_array, b_array)
+            calculated[~np.isfinite(calculated)] = np.nan
+            return pd.Series(calculated.astype(object), index=first.index, name=name, dtype=object).reindex(left.index)
+    output = []
+    for a, b in zip(first, second, strict=True):
+        try:
+            wide_mixed = (isinstance(a, int) and abs(a) > 2**53 and isinstance(b, (float, np.floating))) or (
+                isinstance(b, int) and abs(b) > 2**53 and isinstance(a, (float, np.floating)))
+            if isinstance(a, Decimal) or isinstance(b, Decimal) or wide_mixed:
+                value = decimal_arithmetic(Decimal(a), Decimal(b), method)
+            elif method == "truediv" and isinstance(a, int) and isinstance(b, int) and (
+                abs(a) > 2**53 or abs(b) > 2**53
+            ):
+                value = wide_integer_divide(a, b)
+            elif method == "pow" and b == 0:
+                value = 1
+            else:
+                value = operation(a, b)
+        except (ArithmeticError, ValueError):
+            value = np.nan
+        if isinstance(value, complex) or (isinstance(value, (float, np.floating)) and not np.isfinite(value)):
+            value = np.nan
+        elif isinstance(value, Decimal) and not value.is_finite():
+            value = np.nan
+        output.append(value)
+    return pd.Series(output, index=first.index, name=name, dtype=object).reindex(left.index)

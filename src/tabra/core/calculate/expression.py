@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Mapping
 from typing import Self
+import warnings
 
 import pandas as pd
 
@@ -21,12 +22,14 @@ from ...data.dataset import Dataset
 from ._evaluation import ValueEvaluation
 from ._syntax import check_operand, is_missing_literal, parse_tokens, tokens_for
 from ._values import scalar_value
-from .errors import ExpressionTypeError
+from .errors import ExpressionSyntaxError, ExpressionTypeError
 from .registry import FunctionSpec, lookup
 
 
 def _check_value(node: ast.expr) -> None:
     """缺失可以单独用作赋值公式，其他节点遵循共享计算语法。"""
+    if isinstance(node, (ast.Compare, ast.BoolOp)) or (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)):
+        raise ExpressionSyntaxError("To generate a boolean column, pass your comparison as Condition(formula)")
     if not is_missing_literal(node):
         check_operand(node)
 
@@ -56,6 +59,8 @@ class Expression:
         """引用已有表达式，或把 Python 标量表示成一个值节点。"""
         if isinstance(value, Expression):
             return value._tree
+        if not pd.api.types.is_scalar(value):
+            raise ExpressionTypeError("Expected a formula, cal expression or scalar; add a Series with Variable")
         scalar, kind = scalar_value(value)
         return ast.Constant(value=None if kind == "null" else scalar)
 
@@ -115,6 +120,22 @@ class Expression:
         """构造左侧为外部值的除法。"""
         return self._binary(ast.Div(), other, reverse=True)
 
+    def __floordiv__(self, other: object) -> Expression:
+        """按行计算向下取整的商。"""
+        return self._binary(ast.FloorDiv(), other)
+
+    def __rfloordiv__(self, other: object) -> Expression:
+        """计算外部值除以当前列的整数商。"""
+        return self._binary(ast.FloorDiv(), other, reverse=True)
+
+    def __mod__(self, other: object) -> Expression:
+        """按行计算余数。"""
+        return self._binary(ast.Mod(), other)
+
+    def __rmod__(self, other: object) -> Expression:
+        """计算外部值除以当前列的余数。"""
+        return self._binary(ast.Mod(), other, reverse=True)
+
     def __pow__(self, other: object) -> Expression:
         """构造幂。Python 复合表达式中使用 ** 可以保留幂的优先级。"""
         return self._binary(ast.Pow(), other)
@@ -123,8 +144,23 @@ class Expression:
         """构造以外部值为底数的幂。"""
         return self._binary(ast.Pow(), other, reverse=True)
 
-    __xor__ = __pow__
-    __rxor__ = __rpow__
+    def __xor__(self, other: object) -> Expression:
+        """兼容 Python 中的 ^ 写法，提醒其组合优先级与公式字符串不同。"""
+        warnings.warn("Python parses + before ^. Use ** for powers in cal expressions.", SyntaxWarning, stacklevel=2)
+        return self ** other
+
+    def __rxor__(self, other: object) -> Expression:
+        """兼容外部底数的 ^ 写法。"""
+        warnings.warn("Python parses + before ^. Use ** for powers in cal expressions.", SyntaxWarning, stacklevel=2)
+        return self.__rpow__(other)
+
+    def __abs__(self) -> Expression:
+        """让 Python abs(cal.x) 与公式 abs(x) 使用同一个逐行计算。"""
+        return cal.abs(self)
+
+    def __round__(self, ndigits: int = 0) -> Expression:
+        """支持 Python round(cal.x, 2) 的列运算写法。"""
+        return cal.round(self, ndigits)
 
     def __neg__(self) -> Expression:
         """构造取负表达式。"""
@@ -138,6 +174,12 @@ class Expression:
         """阻止 Python 在表达式尚未绑定数据时直接判断真假。"""
         raise ExpressionTypeError("Evaluate the expression on a Dataset before testing its values")
 
+    def __eq__(self, other: object) -> bool:
+        """阻止未求值的列被当作普通 Python 对象比较，避免把单一布尔值写入所有行。"""
+        raise ExpressionTypeError("For row comparisons, put the comparison in Condition(...) or compare expr.evaluate(data)")
+
+    __ne__ = __lt__ = __le__ = __gt__ = __ge__ = __eq__
+
 
 class _Function:
     """已注册函数的符号入口，支持 cal.log.price 和 cal.log(cal.price + 1)。"""
@@ -148,6 +190,8 @@ class _Function:
 
     def __call__(self, value: object) -> Expression:
         """列名和表达式均可作为函数参数。"""
+        if not isinstance(value, (str, Expression)) and not pd.api.types.is_scalar(value):
+            raise ExpressionTypeError(f"{self._spec.name}() expects a column name or a cal expression")
         arg = cal[value]._tree if isinstance(value, str) else Expression._node(value)
         name = ast.Call(func=ast.Name(id="__tabra_param__", ctx=ast.Load()),
                         args=[ast.Constant(self._spec.name)], keywords=[])
@@ -158,6 +202,16 @@ class _Function:
         if name.startswith("_"):
             raise AttributeError(name)
         return self(name)
+
+
+class _RoundFunction(_Function):
+    """round 的第二个参数明确表示小数位数。"""
+
+    def __call__(self, value: object, ndigits: int = 0) -> Expression:
+        """与字符串 round(x, ndigits) 共用相同的校验和求值。"""
+        node = super().__call__(value)._tree
+        node.args.append(Expression._node(ndigits))
+        return Expression._from_tree(node)
 
 
 class _Calculator:
@@ -174,6 +228,8 @@ class _Calculator:
         if name.startswith("_"):
             raise AttributeError(name)
         spec = lookup(name)
+        if spec is not None and spec.name == "round":
+            return _RoundFunction(spec)
         return _Function(spec) if spec is not None else self[name]
 
 

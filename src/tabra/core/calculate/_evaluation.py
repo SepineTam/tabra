@@ -19,7 +19,7 @@ import pandas as pd
 
 from ...data._dates import date_value
 from ...data.dataset import Dataset
-from ...data.operations import arithmetic_values
+from ...data.operations import arithmetic_values, unary_values
 from ._builtins import PORTABLE_HELPERS
 from ._syntax import ARITHMETIC_METHOD, bound_source, is_date_call, literal, parameter_name, registered_call
 from ._values import _prepare_column, call_custom, parameter, result_series, scalar_value
@@ -50,6 +50,8 @@ class ValueEvaluation:
         self, data: Dataset, params: Mapping[str, object] | None, *, shared: ValueEvaluation | None = None,
     ):
         """同一次写入的筛选和公式共用原列及统计量，按各自语义准备比较类型。"""
+        if params is not None and not isinstance(params, Mapping):
+            raise self.type_error("params must be a mapping of parameter names to values")
         self.data = data
         self.params = params
         self.index = data.index
@@ -63,9 +65,9 @@ class ValueEvaluation:
             try:
                 self.raw_columns[name] = self.data.get_variable(name).values
             except KeyError as error:
-                raise self.column_error(f"Unknown condition column {name!r}") from error
+                raise self.column_error(f"Unknown column {name!r}") from error
             except ValueError as error:
-                raise self.column_error(f"Condition column {name!r}: {error}") from error
+                raise self.column_error(f"Column {name!r}: {error}") from error
         return self.raw_columns[name]
 
     def _column(self, name: str) -> _Operand:
@@ -79,12 +81,12 @@ class ValueEvaluation:
         """检查缺失或向函数传参时直接读取原列，表达式则先计算其值。"""
         return self._column_values(node.id) if isinstance(node, ast.Name) else self._operand(node).values
 
-    def _call_function(self, spec: FunctionSpec, arg: ast.expr) -> object:
+    def _call_function(self, spec: FunctionSpec, arg: ast.expr, *options: object) -> object:
         """将当前列传入解析时确定的函数，保留原始存储类型。"""
         values = self._raw_values(arg)
         try:
             if spec.name in PORTABLE_HELPERS:
-                return spec.implementation(values)
+                return spec.implementation(values, *options)
             return call_custom(spec.implementation, spec.name, spec.kind, values)
         except (ValueError, TypeError, ArithmeticError, KeyError) as error:
             raise self.type_error(f"{spec.name}(): {error}") from error
@@ -117,7 +119,8 @@ class ValueEvaluation:
         if isinstance(node, ast.Call):
             spec = registered_call(node)
             if spec is not None and spec.kind == "elementwise":
-                native = self._call_function(spec, node.args[0])
+                options = [self._bound_value(arg) for arg in node.args[1:]]
+                native = self._call_function(spec, node.args[0], *options)
                 values, kind = _prepare_column(native)
                 return _Operand(values, kind, f"{spec.name}(...)", native)
             try:
@@ -130,13 +133,13 @@ class ValueEvaluation:
             return _Operand(pd.Series(value, index=self.index, dtype=object), kind, repr(node.value))
         if isinstance(node, ast.UnaryOp):
             value = self._operand(node.operand)
-            if value.kind not in {"number", "indicator", "null"}:
+            if value.kind not in {"number", "indicator", "boolean", "null"}:
                 raise self.type_error(f"Expected a number, got {value.source!r} ({value.kind})")
-            result = -value.values.dropna() if isinstance(node.op, ast.USub) else value.values
-            return _Operand(result.reindex(self.index), "number", value.source)
+            result = unary_values(value.values, negative=isinstance(node.op, ast.USub))
+            return _Operand(result, "number", value.source)
         if isinstance(node, ast.BinOp):
             left, right = self._operand(node.left), self._operand(node.right)
-            if any(item.kind not in {"number", "indicator", "null"} for item in (left, right)):
+            if any(item.kind not in {"number", "indicator", "boolean", "null"} for item in (left, right)):
                 raise self.type_error(f"Arithmetic requires numbers: {left.source} ({left.kind}), "
                                          f"{right.source} ({right.kind})")
             try:
