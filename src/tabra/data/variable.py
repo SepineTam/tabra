@@ -19,7 +19,7 @@ from pandas.api.types import is_integer_dtype, is_scalar
 
 from ._dates import DateErrors, DatePrecision, convert_dates
 from .metadata import VariableMetadata
-from .operations import missing_capable
+from .operations import missing_capable, sparse_values
 from .summary import VariableSummary
 from .types import VariableType
 
@@ -55,6 +55,17 @@ class Variable:
         self.value_label_mask = value_label_mask
         if dtype is not None and dtype != self.dtype:
             raise ValueError(f"Declared type {dtype!r} does not match column type {self.dtype.value!r}")
+
+    def __eq__(self, other: object) -> bool:
+        """比较两个变量的名称、标签及原始 Series。与标量逐行比较使用 values。"""
+        if not isinstance(other, Variable):
+            if is_scalar(other):
+                raise TypeError("Compare variable.values with a scalar, or use Condition(...) to build a row mask")
+            return NotImplemented
+        names = pd.Index([self.name], dtype=object, tupleize_cols=False)
+        other_names = pd.Index([other.name], dtype=object, tupleize_cols=False)
+        return (names.equals(other_names) and self.label == other.label
+                and self.value_label_mask == other.value_label_mask and self.values.equals(other.values))
 
     @property
     def dtype(self) -> VariableType:
@@ -100,12 +111,18 @@ class Variable:
         if not is_scalar(value):
             raise TypeError("Assign one scalar value to the selected rows")
         values = self.values.copy(deep=False)
+        sparse = values.dtype if isinstance(values.dtype, pd.SparseDtype) else None
+        if sparse is not None:
+            values = missing_capable(values) if sparse.subtype.kind in "iub" else values.sparse.to_dense()
         if not isinstance(rows, Integral) and values.iloc[rows].empty:
             return
         if isinstance(values.dtype, np.dtype) and values.dtype.kind in "iub" and pd.isna(value):
             values = missing_capable(values)
             value = pd.NA
         values.iloc[rows] = value
+        if sparse is not None and not (sparse.subtype.kind in "iub" and values.hasnans and not pd.isna(sparse.fill_value)):
+            values = pd.Series(pd.arrays.SparseArray(values.to_numpy(dtype=object), dtype=sparse), index=values.index,
+                               name=values.name)
         self.values = values
 
     @property
@@ -136,6 +153,12 @@ class Variable:
         """
         values = self.values
         storage = values.dtype
+        if isinstance(storage, pd.SparseDtype):
+            if dtype is None:
+                dtype = object if storage.subtype.kind in "iub" and values.hasnans else storage.subtype
+            if np.dtype(dtype) == np.dtype(object):
+                return sparse_values(values).to_numpy()
+            return values.to_numpy(dtype=dtype)
         if isinstance(storage, pd.CategoricalDtype):
             storage = values.cat.categories.dtype
         if is_integer_dtype(storage) and (dtype is None or np.dtype(dtype) == np.dtype(object)):
@@ -153,8 +176,8 @@ class Variable:
         labels = self.value_label_mask
         if not labels:
             return self.values.copy()
-        displayed = self.values.astype(object)
+        displayed = sparse_values(self.values).astype(object)
         # 只替换有标签的非缺失编码，保留原列的缺失标记（如 pd.NA 或 NaN）。
-        labeled = displayed.notna() & displayed.isin(labels)
+        labeled = displayed.notna() & displayed.isin(pd.Series(list(labels), dtype=object))
         displayed.loc[labeled] = displayed.loc[labeled].map(labels.__getitem__)
         return displayed

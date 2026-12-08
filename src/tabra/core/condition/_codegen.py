@@ -19,8 +19,8 @@ from textwrap import indent
 import pandas as pd
 
 from ...data._dates import calendar_value, date_value, period_text
-from ...data.operations import apply_numeric_function, arithmetic_values, real_power
-from ...data.summary import column_mean, numeric_mean
+from ...data.operations import apply_numeric_function, arithmetic_values, real_power, sparse_values
+from ...data.summary import column_mean, decimal_precision, numeric_mean, numeric_sample
 from ...data.types import is_boolean_variable
 from ..calculate._builtins import PORTABLE_HELPERS, exponential, natural_log
 from ..calculate._syntax import (
@@ -213,9 +213,11 @@ class _PandasCode:
             self.helpers.update((scalar_value, is_boolean_variable))
         if column_predicate in self.helpers:
             self.helpers.add(is_boolean_variable)
+        if self.helpers.intersection((is_boolean_variable, numeric_sample, _prepare_column)):
+            self.helpers.add(sparse_values)
         if calendar_value in self.helpers or scalar_value in self.helpers:
             prelude.append("import datetime as dt")
-        if self.helpers.intersection((calendar_value, scalar_value, apply_numeric_function, arithmetic_values)):
+        if self.helpers.intersection((calendar_value, scalar_value, apply_numeric_function, arithmetic_values, numeric_sample)):
             prelude.extend(["from decimal import Decimal", "import numpy as np"])
         if arithmetic_values in self.helpers:
             prelude.append("import operator")
@@ -229,7 +231,7 @@ class _PandasCode:
             prelude.extend(["from decimal import localcontext", "from math import inf", "from statistics import mean"])
         for helper in (calendar_value, date_value, parameter, scalar_value, choice_values, is_boolean_variable,
                        column_predicate, compatible_kinds,
-                       numeric_mean, column_mean,
+                       sparse_values, numeric_sample, decimal_precision, numeric_mean, column_mean,
                        _prepare_column, condition_operand, apply_numeric_function, real_power, arithmetic_values,
                        natural_log, exponential, call_custom):
             if helper in self.helpers:

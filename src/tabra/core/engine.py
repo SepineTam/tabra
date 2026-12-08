@@ -12,7 +12,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Hashable
 from pathlib import Path
-from typing import Any, Never, Self, overload
+from typing import Any, Self
 
 import pandas as pd
 
@@ -59,16 +59,6 @@ class Tabra:
         if dataset is not self._data:
             raise AttributeError("Cannot replace the dataset of an existing session")
 
-    @overload
-    def __add__(self, other: Variable, /) -> Self:
-        """追加一列并返回当前会话。"""
-        ...
-
-    @overload
-    def __add__(self, other: Dataset | Tabra, /) -> Never:
-        """整表加法尚未实现。"""
-        ...
-
     def __add__(self, other: Variable | Dataset | Tabra, /) -> Self:
         """通过会话内的数据集执行加法；+ 和 += 都保留同一个会话。"""
         self._data += other
@@ -92,6 +82,11 @@ class Tabra:
     def set_index(self, *names: Hashable) -> None:
         """在当前数据集上设置匹配变量，省略名称时清空。"""
         self.data.set_index(*names)
+
+    def xtset(self, panel_var: Hashable | None = None, time_var: Hashable | None = None, *,
+              clear: bool = False) -> tuple[Hashable | None, Hashable | None]:
+        """登记或查询用于面板估计与状态转移的个体、时间列。"""
+        return self.data._xtset(panel_var, time_var, clear=clear)
 
     @property
     def notes(self) -> str:

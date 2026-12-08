@@ -8,10 +8,20 @@
 # @File   : tabra/data/operations.py
 
 import operator
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 import numpy as np
 import pandas as pd
+
+
+def sparse_values(values: pd.Series) -> pd.Series:
+    """稀疏列直接从原值构造 object Series，保留填充值和不能用双精度表示的整数。"""
+    if isinstance(values.dtype, pd.SparseDtype):
+        if values.dtype.subtype.kind in "mM":
+            # NumPy 将纳秒时间直接转换为 object 时会给出整数刻度。
+            return values.sparse.to_dense().astype(object)
+        return pd.Series(values.to_numpy(dtype=object), index=values.index, name=values.name, dtype=object)
+    return values
 
 
 def missing_capable(values: pd.Series) -> pd.Series:
@@ -19,8 +29,8 @@ def missing_capable(values: pd.Series) -> pd.Series:
     dtype = values.dtype
     if isinstance(dtype, pd.SparseDtype) and dtype.subtype.kind in "iub":
         # 直接给稀疏整数列填 NaN 会转为 float64，可能舍入未选中的大整数。
-        values = values.sparse.to_dense()
-        dtype = values.dtype
+        dtype = dtype.subtype
+        values = sparse_values(values)
     if isinstance(dtype, np.dtype) and dtype.kind in "iu":
         prefix = "Int" if dtype.kind == "i" else "UInt"
         return values.astype(f"{prefix}{dtype.itemsize * 8}")

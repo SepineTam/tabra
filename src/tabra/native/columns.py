@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from ..data.operations import missing_capable
 
 _NULLABLE = {
     **{f"{prefix}{bits}": physical + str(bits)
@@ -238,8 +239,11 @@ def write_column(archive: ZipFile, prefix: str, values: pd.Series) -> dict[str, 
                     left=write_column(archive, f"{prefix}/left", pd.Series(left.array, dtype=left.dtype)),
                     right=write_column(archive, f"{prefix}/right", pd.Series(right.array, dtype=right.dtype)))
     elif isinstance(dtype, pd.SparseDtype):
+        # NumPy 的稠密整数没有 NaN。用 v1 已支持的可空列保存掩码和精确原码。
+        dense = (missing_capable(values) if dtype.subtype.kind in "iub" and pd.isna(dtype.fill_value)
+                 else values.sparse.to_dense())
         meta.update(format="sparse", fill=encode_atom(dtype.fill_value),
-                    dense=write_column(archive, f"{prefix}/dense", values.sparse.to_dense()))
+                    dense=write_column(archive, f"{prefix}/dense", dense))
     elif str(dtype) in _NULLABLE:
         meta.update(format="nullable", dtype=str(dtype))
         _write_array(archive, f"{prefix}/values.npy", values.to_numpy(dtype=_NULLABLE[str(dtype)], na_value=0))
@@ -247,7 +251,7 @@ def write_column(archive: ZipFile, prefix: str, values: pd.Series) -> dict[str, 
     elif isinstance(dtype, np.dtype) and dtype.kind in "biufcmM":
         meta.update(format="numpy", dtype=dtype.str)
         _write_array(archive, f"{prefix}/values.npy", values.to_numpy())
-    elif dtype == object or isinstance(dtype, pd.StringDtype):
+    elif dtype == np.dtype(object) or isinstance(dtype, pd.StringDtype):
         meta.update(format="object")
         if isinstance(dtype, pd.StringDtype):
             meta.update(format="string", storage=dtype.storage, pandas_na=dtype.na_value is pd.NA)
@@ -310,7 +314,11 @@ def read_column(archive: ZipFile, prefix: str, metadata: dict[str, Any], *, _dep
         dense = read_column(archive, f"{prefix}/dense", metadata["dense"], _depth=_depth + 1)
         if len(dense) != length:
             raise ValueError("Native sparse column length mismatch")
-        return pd.Series(pd.arrays.SparseArray(dense, fill_value=decode_atom(metadata["fill"])))
+        fill = decode_atom(metadata["fill"])
+        if str(dense.dtype) in _NULLABLE:
+            dtype = pd.SparseDtype(dense.dtype.numpy_dtype, fill)
+            return pd.Series(pd.arrays.SparseArray(dense.to_numpy(dtype=object), dtype=dtype))
+        return pd.Series(pd.arrays.SparseArray(dense, fill_value=fill))
     if kind in ("string", "object"):
         with archive.open(f"{prefix}/values.json") as stream:
             records = json.load(stream)

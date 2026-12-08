@@ -18,6 +18,7 @@ from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
 from ._dates import DateErrors, DatePrecision
 from .metadata import VariableMetadata
+from .operations import sparse_values
 from .summary import VariableSummary
 from .variable import Variable
 
@@ -88,7 +89,14 @@ class ColumnILoc:
     def __getitem__(self, key):
         """读取一个单元格或返回选中行的 Series 副本，可用于构建筛选条件。"""
         variable, rows = self._select(key)
-        selected = variable.values.iloc[rows]
+        series = variable.values
+        if isinstance(series.dtype, pd.SparseDtype) and not isinstance(rows, Integral):
+            selected = sparse_values(series).iloc[rows]
+            if isinstance(selected, pd.Series):
+                return pd.Series(pd.arrays.SparseArray(selected.to_numpy(dtype=object), dtype=series.dtype),
+                                 index=selected.index, name=series.name)
+            return selected
+        selected = series.iloc[rows]
         return selected.copy() if isinstance(selected, pd.Series) else selected
 
     def __setitem__(self, key, value) -> None:
@@ -126,7 +134,8 @@ class Table:
 
         variable_labels = variable_labels or {}
         value_labels = value_labels or {}
-        return cls.from_columns(df, ((variable_labels.get(name), value_labels.get(name)) for name in df.columns))
+        return cls.from_columns(df, ((variable_labels.get(name), value_labels.get(name))
+                                     for name in _object_labels(df.columns)))
 
     @classmethod
     def from_columns(
@@ -139,6 +148,7 @@ class Table:
         table.columns = df.columns.copy(deep=True)
         table._attrs = deepcopy(df.attrs)
         table._allows_duplicate_labels = df.flags.allows_duplicate_labels
+        column_names = _object_labels(df.columns)
         if index_positions is not None:
             if not cls._is_row_number(df.index):
                 raise ValueError("Stored data with index_positions must use positional row numbers")
@@ -147,15 +157,16 @@ class Table:
             if len(set(index_positions)) != len(index_positions):
                 raise ValueError("Index variables must be distinct")
             for position in index_positions:
-                table._column_position(table.columns[position])
+                table._column_position(column_names[position])
             table._index_positions = list(index_positions)
         elif not cls._is_row_number(df.index):
             table.columns, keys = cls._materialize_index(df.index, table.columns)
             table._variables.extend(keys)
             table._index_positions = list(range(len(keys)))
-        for (name, series), (label, codes) in zip(df.items(), labels, strict=True):
-            values = series.copy()
+        for position, (name, (label, codes)) in enumerate(zip(column_names, labels, strict=True)):
+            values = df.iloc[:, position].copy()
             values.index = table.index
+            values.name = name
             table._variables.append(Variable(
                 name, values, label=label,
                 value_label_mask=dict(codes) if codes is not None else None,

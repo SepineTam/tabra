@@ -17,8 +17,7 @@ from decimal import Decimal
 import numpy as np
 import pandas as pd
 
-from ...data.operations import missing_capable
-from ...data.types import is_boolean_variable
+from ...data.operations import missing_capable, sparse_values
 
 
 def parameter(params: Mapping[str, object] | None, name: str) -> object:
@@ -59,6 +58,7 @@ def scalar_value(value: object) -> tuple[object, str]:
 
 def _prepare_column(values: pd.Series) -> tuple[pd.Series, str]:
     """按列的原始取值判断类型，装箱数值以保留不同位宽整数的比较精度。"""
+    values = sparse_values(values)
     sample = values.cat.categories if isinstance(values.dtype, pd.CategoricalDtype) else values
     if sample.dtype == object:
         sample = sample.dropna()
@@ -75,13 +75,16 @@ def _prepare_column(values: pd.Series) -> tuple[pd.Series, str]:
         family = next(iter(kinds), fallback) if len(kinds) <= 1 else "mixed temporal types"
         return pd.Series([item for item, _ in converted], index=values.index, dtype=object), family
     if kind in {"integer", "floating", "decimal", "mixed-integer-float"} or (
-        kind in {"mixed", "mixed-integer"} and is_boolean_variable(values)
+        kind in {"mixed", "mixed-integer"} and all(
+            isinstance(v, (bool, np.bool_, int, np.integer, float, np.floating, Decimal))
+            and not isinstance(v, np.timedelta64) for v in sample
+        )
     ):
         kind = "number"
     elif kind == "empty":
         kind = "null"
     if kind == "number" and values.dtype == object:
-        raw = pd.Series([v.item() if isinstance(v, np.number) else v for v in values],
+        raw = pd.Series([v.item() if isinstance(v, (np.number, np.bool_)) else v for v in values],
                         index=values.index, dtype=object)
     else:
         raw = values.astype(object)
@@ -127,16 +130,16 @@ def assigned_values(values: pd.Series, original: pd.Series | None, mask: pd.Seri
         raise ValueError("Expression index must match the destination column")
     if mask is not None and not mask.any():
         return original
-    selected = values if whole else values[mask]
+    selected = values if whole else sparse_values(values)[mask]
     if len(selected) and selected.isna().all():
         keep = ~mask if mask is not None else pd.Series(False, index=values.index)
         return missing_capable(original).where(keep)
     if whole:
         return values
-    if original.dtype == values.dtype:
+    if original.dtype == values.dtype and not isinstance(values.dtype, pd.SparseDtype):
         return original.where(~mask, values)
     # 在 object 中合并，避免先把未选中的大整数转换成浮点数。
-    merged = original.astype(object).where(~mask, values.astype(object))
+    merged = sparse_values(original).astype(object).where(~mask, sparse_values(values).astype(object))
     valid = merged.notna()
     dtype = missing_capable(original).dtype if not valid.all() else original.dtype
     try:
@@ -145,7 +148,8 @@ def assigned_values(values: pd.Series, original: pd.Series | None, mask: pd.Seri
     except (ValueError, TypeError, OverflowError):
         pass
     else:
-        if candidate.notna().equals(valid) and candidate[valid].astype(object).eq(merged[valid]).all():
+        candidate_raw = sparse_values(candidate)
+        if candidate_raw.notna().equals(valid) and candidate_raw[valid].astype(object).eq(merged[valid]).all():
             return candidate
     return result_series(merged, _prepare_column(merged)[1])
 

@@ -12,6 +12,8 @@ from enum import Enum
 import pandas as pd
 from pandas.api.types import infer_dtype, is_object_dtype
 
+from .operations import sparse_values
+
 
 def is_boolean_variable(values: pd.Series) -> bool:
     """布尔存储或有效数值全为 0/1 的列视为布尔变量；全缺失的数值列沿用存储类型。"""
@@ -20,6 +22,9 @@ def is_boolean_variable(values: pd.Series) -> bool:
         return False
     if pd.api.types.is_bool_dtype(dtype):
         return True
+    if isinstance(dtype, pd.SparseDtype):
+        values = sparse_values(values)
+        dtype = values.dtype
     if pd.api.types.is_object_dtype(dtype):
         valid = values.dropna()
         kind = pd.api.types.infer_dtype(valid, skipna=False)

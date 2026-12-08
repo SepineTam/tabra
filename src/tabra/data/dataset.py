@@ -12,29 +12,34 @@ from __future__ import annotations
 import sys
 from collections.abc import Hashable, Mapping
 from types import FrameType
-from typing import TYPE_CHECKING, Never, Self, overload
+from typing import TYPE_CHECKING, Self
 
 import pandas as pd
 
+from ._cleaning import Cleaning, _packed
+from ._combine import Combination, add_by_key
+from ._reshape import Reshape
+from ._transform import Columns, Selection, grouped_rows, keys_at, positions, projected
 from ._dates import DateErrors, DatePrecision
 from .metadata import VariableMetadata
 from .summary import VariableSummary
 from .table import ColumnILoc, Table
+from .types import VariableType
 from .variable import Variable
 
 if TYPE_CHECKING:
-    from ..core.calculate import Expression
     from ..core.condition import Condition
     from ..core.engine import Tabra
 
 
-class Dataset:
+class Dataset(Selection, Cleaning, Combination, Reshape):
     """用户通过 tab.data 操作的数据集。内部的 Table 按列保存 Variable。"""
 
     def __init__(self):
         """创建名为 Untitled 的空数据集，之后可以逐列添加变量。"""
         self.name: str = "Untitled"
         self._table = Table()
+        self._panel: tuple[Hashable, Hashable | None] | None = None
 
     @property
     def table_hash(self) -> str:
@@ -164,6 +169,23 @@ class Dataset:
         result = pd.DataFrame(rows, columns=VariableSummary._fields, dtype=object)
         return result.astype({"n": "int64", "missing": "int64"}).rename(columns={"n": "N"})
 
+    def _sample_mask(self, condition: Condition | None, params: Mapping[str, object] | None) -> pd.Series | None:
+        """在当前完整样本上计算观测选择条件。"""
+        from ..core.condition import Condition
+
+        if params is not None and not isinstance(params, Mapping):
+            raise TypeError("params must be a mapping of parameter names to values")
+        if condition is None:
+            return None
+        if not isinstance(condition, Condition):
+            raise TypeError("condition must be a Condition or None")
+        return condition.evaluate(self, params=params)
+
+    def count(self, condition: Condition | None = None, *, params: Mapping[str, object] | None = None) -> int:
+        """返回符合条件的观测行数。省略条件时也计入含缺失值的行。"""
+        mask = self._sample_mask(condition, params)
+        return self.observations if mask is None else int(mask.sum())
+
     def head(self, n: int = 5) -> pd.DataFrame:
         """返回前 n 行的 DataFrame，负数表示省略末尾相应行数。"""
         return self._table.to_pandas(rows=slice(n))
@@ -177,25 +199,51 @@ class Dataset:
         return self._table.get_variable(name)
 
     def gen(
-        self, name: Hashable, expr: str | Expression, condition: Condition | None = None, *,
+        self, name: Hashable, expr: object, condition: Condition | None = None, *,
         replace: bool = False, params: Mapping[str, object] | None = None,
     ) -> None:
         """生成一列。公式与 condition 都读取修改前的全表，条件只决定写入哪些行。
 
         新列未选中的行为缺失；replace=True 时允许覆盖，原列未选中的值和变量标签保留。
-        字符串中的 ^ 表示幂，params 为公式与条件共同提供 @name 参数。
+        expr 可以是公式字符串、cal 表达式、标量或生成布尔值的 Condition。字符串中的 ^ 表示幂，
+        params 为公式与条件共同提供 @name 参数。
         """
         if not isinstance(replace, bool):
             raise TypeError("replace must be a bool")
         self._assign_expression(name, expr, condition, replace=replace, existing_only=False, params=params)
 
-    egen = gen
+    def egen(
+        self, name: Hashable, expr: object, condition: Condition | None = None, *,
+        by: Columns | None = None, replace: bool = False, params: Mapping[str, object] | None = None,
+    ) -> None:
+        """在全组原值上求右侧公式，然后按全表 condition 写回指定行。"""
+        if by is None:
+            self.gen(name, expr, condition, replace=replace, params=params)
+            return
+        from ..core.calculate import Expression
+        from ..core.calculate._values import assigned_values
+        from ..core.condition import Condition
+
+        if not isinstance(replace, bool):
+            raise TypeError("replace must be a bool")
+        target = self._table._assignment_target(name, replace=replace, existing_only=False)
+        groups = grouped_rows(self, positions(self, by), self.index)
+        formula = expr if isinstance(expr, Condition) else Expression.from_value(expr)
+        mask = self._sample_mask(condition, params)
+        assembled = [pd.NA] * self.observations
+        for group in groups or [[]]:
+            subset = projected(self, group)
+            part = formula.evaluate(subset, params=params)
+            for i, value in zip(group, part.tolist(), strict=True):
+                assembled[i] = value
+        updated = assigned_values(_packed(assembled), target.values if target is not None else None, mask)
+        self._table._commit_values(name, target, updated)
 
     def replace(
         self, name: Hashable, expr: object, condition: Condition | None = None, *,
         params: Mapping[str, object] | None = None,
     ) -> None:
-        """只修改已有列。支持公式、cal 表达式以及 missing 等 Python 标量。"""
+        """只修改已有列。expr 与 gen 的用法相同，支持公式、标量和 Condition 的布尔结果。"""
         self._assign_expression(name, expr, condition, replace=True, existing_only=True, params=params)
 
     def _assign_expression(
@@ -211,10 +259,13 @@ class Dataset:
         if condition is not None and not isinstance(condition, Condition):
             raise TypeError("condition must be a Condition or None")
         target = self._table._assignment_target(name, replace=replace, existing_only=existing_only)
-        formula = Expression.from_value(expr)
+        formula = expr if isinstance(expr, Condition) else Expression.from_value(expr)
         evaluation = ValueEvaluation(self, params)
         mask = None if condition is None else condition._mask(self, params, shared=evaluation)
-        values = formula._evaluate_on(evaluation)
+        if isinstance(formula, Condition):
+            values = formula._mask(self, params, shared=evaluation)
+        else:
+            values = formula._evaluate_on(evaluation)
         updated = assigned_values(values, target.values if target is not None else None, mask)
         self._table._commit_values(name, target, updated)
 
@@ -229,16 +280,6 @@ class Dataset:
         """在当前数据集末尾添加一列。新列须与已有观测的索引和顺序一致。"""
         self._table.add_variable(variable)
 
-    @overload
-    def __add__(self, other: Variable, /) -> Self:
-        """追加一列并返回当前数据集。"""
-        ...
-
-    @overload
-    def __add__(self, other: Dataset | Tabra, /) -> Never:
-        """整表相加的匹配规则待定，调用时抛出 NotImplementedError。"""
-        ...
-
     def __add__(self, other: Variable | Dataset | Tabra, /) -> Self:
         """+ 和 += 均原地追加变量，观测数和匹配键的检查沿用 add_variable。"""
         if isinstance(other, Variable):
@@ -248,8 +289,8 @@ class Dataset:
         from ..core.engine import Tabra
 
         if isinstance(other, (Dataset, Tabra)):
-            # TODO: 为后续的 merge 做好准备
-            raise NotImplementedError(f"Addition with a {type(other).__name__} is not implemented")
+            add_by_key(self, other)
+            return self
         raise TypeError(f"Expected a Variable, Dataset or Tabra, got {type(other).__name__}")
 
     def __sub__(self, name: Hashable, /) -> Self:
@@ -260,9 +301,71 @@ class Dataset:
     def drop_variable(self, name: Hashable) -> None:
         """从当前数据集中删除指定变量及其标签，保留观测行。"""
         self._table.drop_variable(name)
+        if self._panel and name in self._panel:
+            self._panel = None
 
     def rename(self, old: Hashable, new: Hashable) -> None:
         """原地修改列名。原名不存在时引发 KeyError，新名已被其他列占用时引发 ValueError。"""
         self._table.rename_variable(old, new)
+        if self._panel:
+            panel, time = self._panel
+            self._panel = (new if panel == old else panel, new if time is not None and time == old else time)
 
     rename_variable = rename
+
+    def _xtset(self, panel_var: Hashable | None = None, time_var: Hashable | None = None, *,
+               clear: bool = False) -> tuple[Hashable | None, Hashable | None]:
+        """设置或查询面板的个体与时间列，重复个体期或缺失键报错。"""
+        if not isinstance(clear, bool):
+            raise TypeError("clear must be a bool")
+        if clear:
+            if panel_var is not None or time_var is not None:
+                raise ValueError("Do not combine clear with a panel or time variable")
+            self._panel = None
+        elif panel_var is not None:
+            self._validate_panel(panel_var, time_var)
+            self._panel = panel_var, time_var
+        elif time_var is not None:
+            raise ValueError("time_var requires panel_var")
+        elif self._panel is not None:
+            # 任何行或单元格操作之后，估计器读取的面板声明仍须有效。
+            try:
+                self._validate_panel(*self._panel)
+            except (KeyError, ValueError, TypeError):
+                self._panel = None
+        return self._panel or (None, None)
+
+    def _validate_panel(self, panel_var: Hashable, time_var: Hashable | None) -> None:
+        """要求个体键非缺失；另指定时间时，个体与时间的组合必须唯一。"""
+        keys = [panel_var] if time_var is None else [panel_var, time_var]
+        records = keys_at(self, positions(self, keys), allow_missing=False)
+        if time_var is not None and len(set(records)) != len(records):
+            raise ValueError("Repeated time within panel")
+
+    def xttrans(self, var: Hashable, *, id: Hashable | None = None, time: Hashable | None = None,
+                condition: Condition | None = None, params: Mapping[str, object] | None = None) -> pd.DataFrame:
+        """按个体内时间顺序统计相邻两条入样观测的状态转移，任一端缺失则跳过。"""
+        from .frequencies import frequency_table
+        from .operations import sparse_values
+
+        panel, wave = self._xtset()
+        key = panel if id is None else id
+        time_key = wave if time is None else time
+        if key is None or time_key is None:
+            raise ValueError("Specify id and time or call xtset(panel_var, time_var) first")
+        k, t = positions(self, [key, time_key])
+        state = self.get_variable(var)
+        mask = self._sample_mask(condition, params)
+        rows = self.index if mask is None else self.index[mask]
+        sample_keys = keys_at(self, [k, t], rows, allow_missing=False)
+        if len(set(sample_keys)) != len(sample_keys):
+            raise ValueError("Repeated time within panel")
+        previous, current = [], []
+        for group in grouped_rows(self, [k], rows):
+            group.sort(key=self._table._variables[t].values.iloc.__getitem__)
+            previous.extend(group[:-1])
+            current.extend(group[1:])
+        values = sparse_values(state.values)
+        a = Variable(var, values.iloc[previous].reset_index(drop=True))
+        b = Variable(var, values.iloc[current].reset_index(drop=True))
+        return frequency_table(a, b, None, sort=False, missing=False)

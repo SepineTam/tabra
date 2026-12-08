@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 from ...data.types import is_boolean_variable
+from ...data.operations import sparse_values
 from ..calculate._values import _prepare_column, scalar_value
 
 
@@ -27,8 +28,9 @@ def condition_operand(values: pd.Series) -> tuple[pd.Series, str]:
 def column_predicate(values: pd.Series) -> pd.Series:
     """单列作条件时，布尔变量保留真假和未知，其余变量按是否有值判断。"""
     if is_boolean_variable(values):
+        values = sparse_values(values)
         return values.eq(1).astype("boolean").mask(values.isna())
-    return values.notna().astype("boolean")
+    return sparse_values(values).notna().astype("boolean")
 
 
 def choice_values(items: object) -> tuple[list[object], str | None]:
