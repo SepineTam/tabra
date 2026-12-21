@@ -11,14 +11,20 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Hashable
+from functools import cached_property
 from pathlib import Path
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import pandas as pd
 
 from ..data.dataset import Dataset
 from ..data.variable import Variable
 from .about import AboutInfo, collect_about
+from .result_store import ResultStore
+
+if TYPE_CHECKING:
+    from ..api.estimation.accessor import EstAccessor
+    from ..models.estimate.base import EstimateResult
 
 
 class Tabra:
@@ -33,6 +39,9 @@ class Tabra:
         self._data = dataset
         self.name = dataset.name if name is None else name
         self._notes: str = ""
+        self._results = ResultStore()
+        self._style = "stata"
+        self._is_display_result = False
 
     @property
     def name(self) -> str:
@@ -99,6 +108,47 @@ class Tabra:
         if not isinstance(text, str):
             raise TypeError("notes must be a string")
         self._notes = text
+
+    @cached_property
+    def est(self) -> EstAccessor:
+        """提供绑定当前会话数据的估计命令。"""
+        from ..api.estimation.accessor import EstAccessor
+        return EstAccessor(self)
+
+    @property
+    def results(self) -> ResultStore:
+        """访问本会话的历史和命名估计结果。"""
+        return self._results
+
+    @property
+    def result(self) -> EstimateResult | None:
+        """返回本会话最近一次成功的估计。"""
+        return self._results.last
+
+    @property
+    def model(self) -> object | None:
+        """返回最近的拟合模型。"""
+        return self._results._last_model
+
+    def set_style(self, style: str) -> None:
+        """设置之后生成的估计报告样式，支持 stata 与 simple。"""
+        if style not in ("stata", "simple"):
+            raise ValueError("style must be 'stata' or 'simple'")
+        self._style = style
+
+    def display_result(self, is_display: bool = True) -> None:
+        """设置拟合完成时是否主动展示文本结果。"""
+        if not isinstance(is_display, bool):
+            raise TypeError("is_display must be bool")
+        self._is_display_result = is_display
+
+    def _finalize_result(self, result: EstimateResult, *, command: str, model: object = None) -> EstimateResult:
+        """保存一次已完成的拟合并按会话偏好显示。"""
+        result._style = self._style
+        if self._is_display_result:
+            print(result)
+        self._results._record(result, command, model)
+        return result
 
     @property
     def table_hash(self) -> str:
