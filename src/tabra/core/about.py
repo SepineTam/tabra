@@ -1,59 +1,43 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 #
-# Copyright (C) 2026 - Present Sepine Tam, Inc. All Rights Reserved
+# Copyright (C) 2026 - Present Song Tan, Inc. All Rights Reserved
 #
-# @Author : Sepine Tam (谭淞)
+# @Author : Song Tan
 # @Email  : sepinetam@gmail.com
-# @File   : about.py
+# @File   : tabra/core/about.py
 
 from __future__ import annotations
 
 import platform
 import shutil
-import sys
 from dataclasses import dataclass
+from html import escape
+from importlib.metadata import PackageNotFoundError, version
 
 import numpy as np
 import pandas as pd
 
 
-try:
-    import psutil
-    _HAS_PSUTIL = True
-except ImportError:
-    _HAS_PSUTIL = False
+_BYTES_PER_GB = 1024**3
 
 
-def _get_ram_info():
-    if not _HAS_PSUTIL:
-        return None, None, None
-    mem = psutil.virtual_memory()  # type: ignore[reportPossiblyUnboundVariable]
-    total_gb = mem.total / (1024 ** 3)
-    used_gb = mem.used / (1024 ** 3)
-    available_gb = mem.available / (1024 ** 3)
-    return total_gb, used_gb, available_gb
-
-
-def _get_disk_info():
-    disk = shutil.disk_usage("/")
-    total_gb = disk.total / (1024 ** 3)
-    used_gb = disk.used / (1024 ** 3)
-    free_gb = disk.free / (1024 ** 3)
-    return total_gb, used_gb, free_gb
-
-
-def _get_cpu_info():
-    if _HAS_PSUTIL:
-        physical = psutil.cpu_count(logical=False)  # type: ignore[reportPossiblyUnboundVariable]
-        logical = psutil.cpu_count(logical=True)  # type: ignore[reportPossiblyUnboundVariable]
-        return physical or "unknown", logical or "unknown"
-    return "unknown", "unknown"
+def _usage_row(label: str, used: float, total: float) -> str:
+    """用一行 HTML 显示资源占用条、已用量和总量。"""
+    fraction = min(1.0, max(0.0, used / total)) if total > 0 else 0.0
+    label = escape(label)
+    return (
+        f'<tr><th scope="row">{label}</th><td>'
+        f'<meter min="0" max="1" value="{fraction:.6f}" aria-label="{label} usage" '
+        f'style="width:8rem;vertical-align:middle">{fraction:.0%}</meter>'
+        f' <span style="white-space:nowrap">{used:.2f} / {total:.2f} GB · {fraction:.0%}</span>'
+        '</td></tr>'
+    )
 
 
 @dataclass
 class AboutInfo:
-    """System and runtime environment information."""
+    """Tabra 的软件版本和系统环境，可在终端和 Notebook 中查看。"""
 
     tabra_version: str
     python_version: str
@@ -73,127 +57,98 @@ class AboutInfo:
     pandas_version: str
     numpy_version: str
 
-    def __str__(self) -> str:
-        lines = [
-            "Tabra Environment",
-            "=" * 50,
-            f"  Tabra version      : {self.tabra_version}",
-            f"  Python version     : {self.python_version}",
-            "-" * 50,
-            f"  OS                 : {self.os_name}",
-            f"  OS version         : {self.os_version}",
-            f"  OS release         : {self.os_release}",
-            f"  Machine            : {self.machine}",
-            f"  Processor          : {self.processor}",
-            "-" * 50,
-            f"  CPU (physical)     : {self.cpu_physical}",
-            f"  CPU (logical)      : {self.cpu_logical}",
-        ]
-        if self.ram_total_gb is not None:
-            lines += [
-                "-" * 50,
-                f"  RAM total          : {self.ram_total_gb:.2f} GB",
-                f"  RAM used           : {self.ram_used_gb:.2f} GB",
-                f"  RAM available      : {self.ram_available_gb:.2f} GB",
-            ]
-        lines += [
-            "-" * 50,
-            f"  Disk total         : {self.disk_total_gb:.2f} GB",
-            f"  Disk used          : {self.disk_used_gb:.2f} GB",
-            f"  Disk free          : {self.disk_free_gb:.2f} GB",
-            "-" * 50,
-            f"  Pandas version     : {self.pandas_version}",
-            f"  NumPy version      : {self.numpy_version}",
-            "=" * 50,
-        ]
-        return "\n".join(lines)
-
-    def _repr_html_(self) -> str:
-        """HTML representation for Jupyter notebooks."""
+    def _rows(self, *, include_usage: bool = True) -> list[tuple[str, str]]:
+        """整理环境字段，按需列出内存和磁盘明细。"""
         rows = [
             ("Tabra version", self.tabra_version),
             ("Python version", self.python_version),
-            ("OS", f"{self.os_name} {self.os_version}"),
+            ("OS", self.os_name),
+            ("OS version", self.os_version),
             ("OS release", self.os_release),
             ("Machine", self.machine),
             ("Processor", self.processor),
             ("CPU (physical)", str(self.cpu_physical)),
             ("CPU (logical)", str(self.cpu_logical)),
         ]
-        if self.ram_total_gb is not None:
-            rows += [
-                ("RAM total", f"{self.ram_total_gb:.2f} GB"),
-                ("RAM used", f"{self.ram_used_gb:.2f} GB"),
-                ("RAM available", f"{self.ram_available_gb:.2f} GB"),
-            ]
-        rows += [
-            ("Disk total", f"{self.disk_total_gb:.2f} GB"),
-            ("Disk used", f"{self.disk_used_gb:.2f} GB"),
-            ("Disk free", f"{self.disk_free_gb:.2f} GB"),
+        if include_usage:
+            for label, value in (
+                ("RAM total", self.ram_total_gb),
+                ("RAM used", self.ram_used_gb),
+                ("RAM available", self.ram_available_gb),
+                ("Disk total", self.disk_total_gb),
+                ("Disk used", self.disk_used_gb),
+                ("Disk free", self.disk_free_gb),
+            ):
+                if value is not None:
+                    rows.append((label, f"{value:.2f} GB"))
+        rows.extend([
             ("Pandas version", self.pandas_version),
             ("NumPy version", self.numpy_version),
+        ])
+        return rows
+
+    def __str__(self) -> str:
+        """把报告渲染为终端可读的纯文本。"""
+        lines = ["Tabra Environment", "=" * 50]
+        lines.extend(f"  {label:<19}: {value}" for label, value in self._rows())
+        lines.append("=" * 50)
+        return "\n".join(lines)
+
+    def __repr__(self) -> str:
+        """在交互式会话中使用同一份纯文本报告。"""
+        return str(self)
+
+    def _repr_html_(self) -> str:
+        """把报告渲染为 HTML 表格，内存和磁盘各用一行展示占用情况。"""
+        rows = [
+            f'<tr><th scope="row">{escape(label)}</th><td>{escape(value)}</td></tr>'
+            for label, value in self._rows(include_usage=False)
         ]
-        html_rows = "".join(
-            f"<tr><td style='padding:3px 14px 3px 0;color:#555;font-weight:600;'>"
-            f"{k}</td><td style='padding:3px 0;'>{v}</td></tr>"
-            for k, v in rows
-        )
-        return (
-            "<div style='font-family:monospace;font-size:13px;'>"
-            "<table style='border-collapse:collapse;'>"
-            f"{html_rows}"
-            "</table></div>"
-        )
+        if self.ram_total_gb is not None and self.ram_used_gb is not None:
+            rows.append(_usage_row("RAM", self.ram_used_gb, self.ram_total_gb))
+        rows.append(_usage_row("Disk", self.disk_used_gb, self.disk_total_gb))
+        return f"<table><caption>Tabra Environment</caption><tbody>{''.join(rows)}</tbody></table>"
 
 
-class About:
-    """Accessor for retrieving system and runtime information."""
+def collect_about() -> AboutInfo:
+    """收集版本和系统信息，按需使用可选的 psutil 读取 CPU 和内存。"""
+    try:
+        tabra_version = version("tabra")
+    except PackageNotFoundError:
+        tabra_version = "unknown"
 
-    def __init__(self, tabra):
-        self._tabra = tabra
+    cpu_physical: int | str = "unknown"
+    cpu_logical: int | str = "unknown"
+    ram_total = ram_used = ram_available = None
+    try:
+        import psutil
+    except ImportError:
+        pass
+    else:
+        cpu_physical = psutil.cpu_count(logical=False) or "unknown"
+        cpu_logical = psutil.cpu_count(logical=True) or "unknown"
+        memory = psutil.virtual_memory()
+        ram_total = memory.total / _BYTES_PER_GB
+        ram_used = memory.used / _BYTES_PER_GB
+        ram_available = memory.available / _BYTES_PER_GB
 
-    def __call__(self, is_display: bool = True) -> AboutInfo:
-        """Return system and runtime environment information.
-
-        Args:
-            is_display (bool): If True, print the information immediately.
-                Default True.
-
-        Returns:
-            AboutInfo: A dataclass containing system and runtime info.
-        """
-        info = self._collect()
-        if is_display:
-            print(info)
-        return info
-
-    def _collect(self) -> AboutInfo:
-        try:
-            from importlib.metadata import version
-            tabra_version = version("tabra")
-        except Exception:
-            tabra_version = "unknown"
-
-        ram_total, ram_used, ram_avail = _get_ram_info()
-        disk_total, disk_used, disk_free = _get_disk_info()
-        cpu_phys, cpu_log = _get_cpu_info()
-
-        return AboutInfo(
-            tabra_version=tabra_version,
-            python_version=f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-            os_name=platform.system(),
-            os_version=platform.version(),
-            os_release=platform.release(),
-            machine=platform.machine(),
-            processor=platform.processor() or "unknown",
-            cpu_physical=cpu_phys,
-            cpu_logical=cpu_log,
-            ram_total_gb=ram_total,
-            ram_used_gb=ram_used,
-            ram_available_gb=ram_avail,
-            disk_total_gb=disk_total,
-            disk_used_gb=disk_used,
-            disk_free_gb=disk_free,
-            pandas_version=pd.__version__,
-            numpy_version=np.__version__,
-        )
+    disk = shutil.disk_usage("/")
+    return AboutInfo(
+        tabra_version=tabra_version,
+        python_version=platform.python_version(),
+        os_name=platform.system(),
+        os_version=platform.version(),
+        os_release=platform.release(),
+        machine=platform.machine(),
+        processor=platform.processor() or "unknown",
+        cpu_physical=cpu_physical,
+        cpu_logical=cpu_logical,
+        ram_total_gb=ram_total,
+        ram_used_gb=ram_used,
+        ram_available_gb=ram_available,
+        disk_total_gb=disk.total / _BYTES_PER_GB,
+        disk_used_gb=disk.used / _BYTES_PER_GB,
+        disk_free_gb=disk.free / _BYTES_PER_GB,
+        pandas_version=pd.__version__,
+        numpy_version=np.__version__,
+    )

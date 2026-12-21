@@ -1,72 +1,75 @@
-"""Result history for a :class:`TabraData` analysis session."""
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+#
+# Copyright (C) 2026 - Present Song Tan, Inc. All Rights Reserved
+#
+# @Author : Song Tan
+# @Email  : sepinetam@gmail.com
+# @File   : tabra/core/result_store.py
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..models.estimate.base import EstimateResult
 
 
 @dataclass(frozen=True)
 class ResultRecord:
-    """One completed command and its associated objects."""
+    """保存一次成功拟合的命令、结果和模型。"""
 
     command: str
-    result: Any
-    model: Any = None
+    result: EstimateResult
+    model: object
 
 
 class ResultStore:
-    """Keep completed results without changing the legacy ``tab.result`` API."""
+    """当前会话的估计历史与命名结果。"""
 
     def __init__(self) -> None:
-        self._records: list[ResultRecord] = []
-        self._named: dict[str, ResultRecord] = {}
+        """新会话从空历史开始。"""
+        self._history: list[ResultRecord] = []
+        self._named: dict[str, EstimateResult] = {}
 
     @property
-    def last(self):
-        """Return the latest result, or ``None`` before the first command."""
-        if not self._records:
-            return None
-        return self._records[-1].result
+    def last(self) -> EstimateResult | None:
+        """返回最近一次成功估计的结果。"""
+        return self._history[-1].result if self._history else None
 
     @property
     def history(self) -> tuple[ResultRecord, ...]:
-        """Return an immutable view of the command history."""
-        return tuple(self._records)
+        """按完成顺序返回历史记录。"""
+        return tuple(self._history)
 
-    def add(self, result, *, command: str, model=None) -> ResultRecord:
-        """Append a completed command to the session history."""
-        record = ResultRecord(command=command, result=result, model=model)
-        self._records.append(record)
-        return record
+    @property
+    def _last_model(self) -> object | None:
+        """直接从最后一条记录读取模型，避免复制整段历史。"""
+        return self._history[-1].model if self._history else None
 
-    def store(self, name: str, result=None) -> None:
-        """Store the latest or a supplied result under a reusable name."""
-        if not name or not isinstance(name, str):
+    def _record(self, result: EstimateResult, command: str, model: object) -> None:
+        """在模型完成后一次性登记。"""
+        self._history.append(ResultRecord(command, result, model))
+
+    def store(self, name: str, result: EstimateResult | None = None) -> None:
+        """按名称保存给定或最近的结果，同名记录更新为新结果。"""
+        if not isinstance(name, str) or not name.strip():
             raise ValueError("name must be a non-empty string")
-
         if result is None:
-            if not self._records:
-                raise ValueError("No result is available to store")
-            record = self._records[-1]
-        else:
-            record = next(
-                (item for item in reversed(self._records) if item.result is result),
-                ResultRecord(command="", result=result),
-            )
-        self._named[name] = record
+            result = self.last
+        if result is None:
+            raise ValueError("No estimation result to store")
+        from ..models.estimate.base import EstimateResult
+        if not isinstance(result, EstimateResult):
+            raise TypeError("result must be an EstimateResult")
+        self._named[name] = result
 
-    def get(self, name: str):
-        """Return a named result."""
-        try:
-            return self._named[name].result
-        except KeyError as exc:
-            raise KeyError(f"Stored result '{name}' was not found") from exc
+    def get(self, name: str) -> EstimateResult:
+        """按名称读取结果，名称不存在时抛 KeyError。"""
+        return self._named[name]
 
     def clear(self) -> None:
-        """Clear command history and named results."""
-        self._records.clear()
+        """清除当前会话历史和命名结果。"""
+        self._history.clear()
         self._named.clear()
-
-    def __len__(self) -> int:
-        return len(self._records)
